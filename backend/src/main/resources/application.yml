@@ -1,0 +1,48 @@
+server:
+  port: ${CSM_PORT:37701}
+  forward-headers-strategy: native
+
+spring:
+  application:
+    name: cloud-server-manager
+  servlet:
+    multipart:
+      max-file-size: 32MB
+      max-request-size: 32MB
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+csm:
+  data-dir: ${CSM_DATA_DIR:./data}
+  auth:
+    rp-id: ${CSM_RP_ID:localhost}
+    rp-name: ${CSM_RP_NAME:Cloud Server Manager}
+    allowed-origins: ${CSM_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:37701}
+    session-ttl-hours: ${CSM_SESSION_TTL_HOURS:168}
+    pre-auth-ttl-seconds: 180
+  vault:
+    argon2-memory-kb: 65536
+    argon2-iterations: 3
+    argon2-parallelism: 1
+    max-concurrent-kdf: ${CSM_MAX_CONCURRENT_KDF:2}
+  network:
+    geoip-file: ${CSM_GEOIP_FILE:}
+    proxy-connect-timeout-ms: 8000
+    proxy-response-timeout-ms: 15000
+    proxy-test-urls:
+      - https://api.ipify.org?format=json
+      - https://api-ipv4.ip.sb/ip
+  providers:
+    ph24-base-url: ${CSM_PH24_BASE_URL:https://ph24.io/api/v1}
+  ssh:
+    ws-ticket-ttl-seconds: 30
+    connect-timeout-ms: 10000
+    auth-timeout-ms: 10000
+    heartbeat-interval-seconds: 30
+    max-concurrent-sessions: 20

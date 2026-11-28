@@ -1,0 +1,15 @@
+services:
+  cloud-server-manager:
+    build: .
+    container_name: cloud-server-manager
+    ports:
+      - "37701:37701"
+    volumes:
+      # Must mount the directory (not a single .db file) to support SQLite WAL (-wal / -shm)
+      - ./data:/app/data
+    environment:
+      - CSM_DATA_DIR=/app/data
+      - CSM_RP_ID=localhost
+      - CSM_RP_NAME=Cloud Server Manager
+      - CSM_ALLOWED_ORIGINS=http://localhost:37701
+    restart: unless-stopped

@@ -1,0 +1,18 @@
+# Build outputs
+backend/target/
+frontend/node_modules/
+frontend/dist/
+
+# Runtime SQLite WAL data
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+.env
+.env.local

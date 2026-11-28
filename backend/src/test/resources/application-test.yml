@@ -1,0 +1,11 @@
+csm:
+  auth:
+    rp-id: localhost
+    rp-name: Cloud Server Manager Test
+    allowed-origins:
+      - http://localhost:5173
+      - http://localhost:37701
+  vault:
+    argon2-memory-kb: 4096
+    argon2-iterations: 1
+    argon2-parallelism: 1
