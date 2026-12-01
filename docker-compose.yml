@@ -13,3 +13,5 @@ services:
       - CSM_RP_NAME=Cloud Server Manager
       - CSM_ALLOWED_ORIGINS=http://localhost:37701
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
