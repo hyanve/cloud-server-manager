@@ -32,6 +32,7 @@ import { IpWithFlag } from '../components/IpWithFlag';
 import { ServerSshConfigModal } from '../components/ServerSshConfigModal';
 import type { CloudAccount, PowerAction, ProviderType, ServerInstance } from '../types/api';
 import { formatTimestamp } from '../utils/format';
+import { getProviderMeta, PROVIDER_FILTER_OPTIONS } from '../utils/providers';
 
 function statusColor(status: string): string {
   const s = status.toLowerCase();
@@ -44,6 +45,7 @@ function statusColor(status: string): string {
 function resourceKindLabel(kind: ServerInstance['resourceKind']): string {
   if (kind === 'aliyun_ecs') return 'ECS';
   if (kind === 'ph24_vps') return 'VPS';
+  if (kind === 'gcp_gce') return 'GCE';
   return 'Cloud';
 }
 
@@ -150,16 +152,19 @@ export const ServersPage: React.FC = () => {
     {
       title: '云厂商 / 地域',
       width: 160,
-      render: (_, record) => (
-        <Space orientation="vertical" size={2}>
-          <Tag color={record.providerType === 'ph24' ? 'purple' : 'orange'} variant="filled">
-            {record.providerType === 'ph24' ? 'ph24.io' : '阿里云 ECS'}
-          </Tag>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {record.region ?? '-'}
-          </Typography.Text>
-        </Space>
-      ),
+      render: (_, record) => {
+        const meta = getProviderMeta(record.providerType);
+        return (
+          <Space orientation="vertical" size={2}>
+            <Tag color={meta.color} variant="filled">
+              {meta.label}
+            </Tag>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {record.region ?? '-'}
+            </Typography.Text>
+          </Space>
+        );
+      },
     },
     {
       title: '状态',
@@ -315,14 +320,11 @@ export const ServersPage: React.FC = () => {
           />
           <Select
             allowClear
-            style={{ width: 130 }}
+            style={{ width: 140 }}
             placeholder="全部厂商"
             value={providerType}
             onChange={(v: ProviderType | undefined) => setProviderType(v)}
-            options={[
-              { label: 'ph24.io', value: 'ph24' },
-              { label: '阿里云 ECS', value: 'aliyun_ecs' },
-            ]}
+            options={PROVIDER_FILTER_OPTIONS}
           />
           <Select
             allowClear

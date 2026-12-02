@@ -7,8 +7,10 @@ import {
   DeleteOutlined,
   EditOutlined,
   PlusOutlined,
+  QuestionCircleOutlined,
   ReloadOutlined,
   SyncOutlined,
+  UploadOutlined,
 } from '@ant-design/icons';
 import {
   Alert,
@@ -19,6 +21,7 @@ import {
   Input,
   Modal,
   Popconfirm,
+  Popover,
   Select,
   Space,
   Switch,
@@ -26,6 +29,8 @@ import {
   Tag,
   Tooltip,
   Typography,
+  Upload,
+  theme,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { api } from '../api/endpoints';
@@ -39,6 +44,7 @@ import type {
   SaveAccountPayload,
 } from '../types/api';
 import { formatTimestamp } from '../utils/format';
+import { getProviderMeta, PROVIDER_SELECT_OPTIONS, supportsProviderProxy } from '../utils/providers';
 
 const DEFAULT_ALIYUN_REGIONS: RegionOption[] = [
   { regionId: 'cn-hangzhou', localName: '华东1（杭州）' },
@@ -52,6 +58,7 @@ const DEFAULT_ALIYUN_REGIONS: RegionOption[] = [
 
 export const AccountsPage: React.FC = () => {
   const { message } = AntdApp.useApp();
+  const { token } = theme.useToken();
 
   const [accounts, setAccounts] = useState<CloudAccount[]>([]);
   const [proxies, setProxies] = useState<ProxyProfile[]>([]);
@@ -113,16 +120,76 @@ export const AccountsPage: React.FC = () => {
       apiToken: '',
       accessKeyId: '',
       accessKeySecret: '',
+      serviceAccountJson: '',
     });
     setModalOpen(true);
   };
+
+  const tryAutofillGcpProjectId = (rawJson: string) => {
+    const trimmed = rawJson.trim();
+    if (!trimmed.startsWith('{')) return;
+    try {
+      const parsed = JSON.parse(trimmed) as { project_id?: unknown };
+      const currentProject = form.getFieldValue('projectId');
+      if (
+        typeof parsed.project_id === 'string' &&
+        parsed.project_id.trim() &&
+        (!currentProject || !String(currentProject).trim())
+      ) {
+        form.setFieldValue('projectId', parsed.project_id.trim());
+      }
+    } catch {
+      // Ignore partial JSON while typing/pasting
+    }
+  };
+
+  const handleGcpJsonFileUpload = (file: File) => {
+    void file
+      .text()
+      .then((content) => {
+        form.setFieldValue('serviceAccountJson', content);
+        tryAutofillGcpProjectId(content);
+        message.success(`已导入 ${file.name}`);
+      })
+      .catch(() => {
+        message.error('读取 JSON 文件失败');
+      });
+    return false;
+  };
+
+  const renderHelpLabel = (
+    text: string,
+    popoverTitle: string,
+    popoverContent: React.ReactNode,
+    overlayMaxWidth?: number,
+  ) => (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      <span>{text}</span>
+      <Popover
+        title={popoverTitle}
+        trigger={['hover', 'click']}
+        overlayStyle={overlayMaxWidth ? { maxWidth: overlayMaxWidth } : undefined}
+        content={popoverContent}
+      >
+        <QuestionCircleOutlined
+          onClick={(e) => e.preventDefault()}
+          style={{
+            color: token.colorTextDescription,
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+          }}
+        />
+      </Popover>
+    </span>
+  );
 
   const handleSave = async (values: SaveAccountPayload) => {
     setSaving(true);
     try {
       const payload: SaveAccountPayload = {
         ...values,
-        proxyId: values.providerType === 'ph24' ? values.proxyId || null : null,
+        proxyId: supportsProviderProxy(values.providerType) ? values.proxyId || null : null,
       };
       if (editing) {
         await api.accounts.update(editing.id, payload);
@@ -236,36 +303,34 @@ export const AccountsPage: React.FC = () => {
     {
       title: '云厂商',
       dataIndex: 'providerType',
-      width: 120,
-      render: (val: ProviderType) =>
-        val === 'ph24' ? (
-          <Tag color="purple" variant="filled">
-            ph24.io
+      width: 130,
+      render: (val: ProviderType) => {
+        const meta = getProviderMeta(val);
+        return (
+          <Tag color={meta.color} variant="filled">
+            {meta.label}
           </Tag>
-        ) : (
-          <Tag color="orange" variant="filled">
-            阿里云 ECS
-          </Tag>
-        ),
+        );
+      },
     },
     {
       title: '范围 (Project / Regions)',
       render: (_, record) =>
-        record.providerType === 'ph24' ? (
-          <Typography.Text code>{record.scope.projectId ?? '-'}</Typography.Text>
-        ) : (
+        record.providerType === 'aliyun_ecs' ? (
           <Space wrap size={4}>
             {(record.scope.regions ?? []).map((r) => (
               <Tag key={r}>{r}</Tag>
             ))}
           </Space>
+        ) : (
+          <Typography.Text code>{record.scope.projectId ?? '-'}</Typography.Text>
         ),
     },
     {
       title: 'API 出口',
       width: 150,
       render: (_, record) =>
-        record.providerType === 'aliyun_ecs' ? (
+        !supportsProviderProxy(record.providerType) ? (
           <Tag variant="filled">直连</Tag>
         ) : record.proxyName ? (
           <Tag color="blue" variant="filled">
@@ -377,42 +442,127 @@ export const AccountsPage: React.FC = () => {
           </Form.Item>
 
           <Form.Item name="providerType" label="云厂商" rules={[{ required: true }]}>
-            <Select
-              disabled={Boolean(editing)}
-              options={[
-                { label: 'ph24.io (ProHosting24)', value: 'ph24' },
-                { label: '阿里云 ECS', value: 'aliyun_ecs' },
-              ]}
-            />
+            <Select disabled={Boolean(editing)} options={PROVIDER_SELECT_OPTIONS} />
           </Form.Item>
 
           {providerWatched === 'ph24' ? (
             <>
               <Form.Item
                 name="projectId"
-                label="Project ID"
+                label={renderHelpLabel(
+                  'Project ID',
+                  '获取 Project ID',
+                  <span>
+                    登录{' '}
+                    <Typography.Link href="https://ph24.io" target="_blank" rel="noopener noreferrer">
+                      https://ph24.io
+                    </Typography.Link>
+                    ，左侧 Project → Settings → General → Project ID
+                  </span>,
+                )}
                 rules={[{ required: true, message: '请输入 ph24 Project ID (如 prj_...)' }]}
               >
                 <Input placeholder="prj_01J..." />
               </Form.Item>
               <Form.Item
                 name="apiToken"
-                label="Project API Token"
+                label={renderHelpLabel(
+                  'Project API Token',
+                  '配置 API Token',
+                  <span>
+                    前往{' '}
+                    <Typography.Link
+                      href="https://ph24.io/cp/developers/tokens"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      https://ph24.io/cp/developers/tokens
+                    </Typography.Link>{' '}
+                    创建或查看 API Token
+                  </span>,
+                )}
                 rules={editing ? [] : [{ required: true, message: '请输入 API Token (ph24_...)' }]}
               >
                 <Input.Password placeholder={editing ? '留空保持原 Token 不变' : 'ph24_...'} />
               </Form.Item>
-              <Form.Item name="proxyId" label="API 访问代理（可选）">
-                <Select
-                  allowClear
-                  placeholder="直连（不使用代理）"
-                  options={proxies
-                    .filter((p) => p.enabled)
-                    .map((p) => ({
-                      label: `${p.name} (${p.type}://${p.host}:${p.port})`,
-                      value: p.id,
-                    }))}
-                />
+            </>
+          ) : providerWatched === 'gcp' ? (
+            <>
+              <Form.Item
+                required={!editing}
+                label={
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    {renderHelpLabel(
+                      'Service Account JSON',
+                      '如何创建 Service Account JSON 密钥',
+                      <Space orientation="vertical" size={4} style={{ fontSize: 13 }}>
+                        <span>
+                          1. 打开{' '}
+                          <Typography.Link
+                            href="https://console.cloud.google.com/iam-admin/serviceaccounts"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            GCP Service Accounts 控制台
+                          </Typography.Link>
+                          ，顶部选择目标项目（Project）。
+                        </span>
+                        <span>2. 点击「+ Create service account」，填写名称后继续。</span>
+                        <span>
+                          3. 授予最小权限角色：
+                          <Typography.Text code>Compute Instance Admin (v1)</Typography.Text> 与{' '}
+                          <Typography.Text code>Compute Security Admin</Typography.Text>。
+                        </span>
+                        <span>4. 点进该服务账号 → Keys → Add key → Create new key → 选择 JSON 下载。</span>
+                        <span>
+                          5. 确保项目已启用{' '}
+                          <Typography.Link
+                            href="https://console.cloud.google.com/apis/library/compute.googleapis.com"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            Compute Engine API
+                          </Typography.Link>
+                          。
+                        </span>
+                      </Space>,
+                      420,
+                    )}
+                    <Upload
+                      accept=".json,application/json"
+                      showUploadList={false}
+                      beforeUpload={handleGcpJsonFileUpload}
+                    >
+                      <Button size="small" icon={<UploadOutlined />}>
+                        导入 JSON 文件
+                      </Button>
+                    </Upload>
+                  </span>
+                }
+              >
+                <Form.Item
+                  name="serviceAccountJson"
+                  noStyle
+                  rules={editing ? [] : [{ required: true, message: '请粘贴或导入 Service Account JSON 密钥' }]}
+                >
+                  <Input.TextArea
+                    rows={5}
+                    placeholder={
+                      editing
+                        ? '留空保持原 Service Account 密钥不变'
+                        : '{\n  "type": "service_account",\n  "project_id": "...",\n  "private_key": "-----BEGIN PRIVATE KEY-----...",\n  "client_email": "..."\n}'
+                    }
+                    onChange={(e) => tryAutofillGcpProjectId(e.target.value)}
+                    style={{ fontFamily: 'monospace', fontSize: 12 }}
+                  />
+                </Form.Item>
+              </Form.Item>
+              <Form.Item
+                name="projectId"
+                label="GCP Project ID（可选）"
+                extra="留空将自动从 Service Account JSON 中的 project_id 读取；跨项目授权时可手动指定。"
+              >
+                <Input placeholder="留空自动读取 JSON 中的 project_id" />
               </Form.Item>
             </>
           ) : (
@@ -462,6 +612,21 @@ export const AccountsPage: React.FC = () => {
                 </Form.Item>
               </Form.Item>
             </>
+          )}
+
+          {(providerWatched === 'ph24' || providerWatched === 'gcp') && (
+            <Form.Item name="proxyId" label="API 访问代理（可选）">
+              <Select
+                allowClear
+                placeholder="直连（不使用代理）"
+                options={proxies
+                  .filter((p) => p.enabled)
+                  .map((p) => ({
+                    label: `${p.name} (${p.type}://${p.host}:${p.port})`,
+                    value: p.id,
+                  }))}
+              />
+            </Form.Item>
           )}
 
           <Form.Item name="enabled" label="启用账号" valuePropName="checked">

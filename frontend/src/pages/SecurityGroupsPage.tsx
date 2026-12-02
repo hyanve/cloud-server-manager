@@ -23,9 +23,11 @@ import {
   Row,
   Select,
   Space,
+  Switch,
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -33,6 +35,13 @@ import { useSearchParams } from 'react-router-dom';
 import { api } from '../api/endpoints';
 import { ApiError } from '../api/http';
 import { IpWithFlag } from '../components/IpWithFlag';
+import {
+  createProtocolRow,
+  parseRuleToProtocolRows,
+  ProtocolRulesTable,
+  serializeProtocolRows,
+  type ProtocolRuleRow,
+} from '../components/ProtocolRulesTable';
 import { VisitorIpPills } from '../components/VisitorIpPills';
 import { useVisitorIps } from '../hooks/useVisitorIps';
 import type {
@@ -45,10 +54,12 @@ import type {
   SecurityGroupSummary,
 } from '../types/api';
 import { formatTimestamp } from '../utils/format';
+import { getProviderMeta, PROVIDER_FILTER_OPTIONS } from '../utils/providers';
 
 function kindLabel(kind: SecurityGroupSummary['resourceKind']): string {
   if (kind === 'aliyun_sg') return '阿里云安全组';
   if (kind === 'ph24_vps_fw') return 'ph24 VPS 防火墙';
+  if (kind === 'gcp_ngfw_policy') return 'GCP Cloud NGFW';
   return 'ph24 Cloud 防火墙';
 }
 
@@ -79,11 +90,12 @@ export const SecurityGroupsPage: React.FC = () => {
   const [addingRules, setAddingRules] = useState(false);
   const [cidrList, setCidrList] = useState<string[]>(['0.0.0.0/0']);
   const [cidrInput, setCidrInput] = useState('');
+  const [addProtocolRows, setAddProtocolRows] = useState<ProtocolRuleRow[]>(() => [
+    createProtocolRow('tcp', '22'),
+  ]);
   const [addRuleForm] = Form.useForm<{
     direction: 'inbound' | 'outbound';
     action: 'allow' | 'drop';
-    protocol: string;
-    portRange: string;
     priority?: number;
     description?: string;
   }>();
@@ -91,7 +103,15 @@ export const SecurityGroupsPage: React.FC = () => {
   // Edit rule modal
   const [editingRule, setEditingRule] = useState<SecurityGroupRule | null>(null);
   const [savingRule, setSavingRule] = useState(false);
-  const [editRuleForm] = Form.useForm<AddRuleCommand>();
+  const [togglingRuleKeys, setTogglingRuleKeys] = useState<Set<string>>(() => new Set());
+  const [editProtocolRows, setEditProtocolRows] = useState<ProtocolRuleRow[]>([]);
+  const [editRuleForm] = Form.useForm<{
+    direction: 'inbound' | 'outbound';
+    action: 'allow' | 'drop';
+    cidr: string;
+    priority?: number;
+    description?: string;
+  }>();
 
   // Apply preset modal
   const [applyPresetOpen, setApplyPresetOpen] = useState(false);
@@ -129,6 +149,40 @@ export const SecurityGroupsPage: React.FC = () => {
     void loadAll();
   }, [loadAll]);
 
+  const hasPendingBackendRules = drawerOpen && Boolean(activeGroup?.pendingRuleIds?.length);
+  const activeGroupId = activeGroup?.id;
+
+  useEffect(() => {
+    if (!hasPendingBackendRules || !activeGroupId) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void api.securityGroups
+        .detail(activeGroupId)
+        .then((detail) => {
+          if (cancelled) return;
+          setActiveGroup((prev) => (prev && prev.id === detail.id ? detail : prev));
+          if (!detail.pendingRuleIds || detail.pendingRuleIds.length === 0) {
+            void loadAll();
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll errors; next tick will retry
+        });
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasPendingBackendRules, activeGroupId, loadAll]);
+
+  const isRulePending = (ruleId: string): boolean => {
+    if (!activeGroup) return false;
+    return (
+      togglingRuleKeys.has(`${activeGroup.id}:${ruleId}`) ||
+      (activeGroup.pendingRuleIds?.includes(ruleId) ?? false)
+    );
+  };
+
   const openGroupDrawer = async (id: string) => {
     setDrawerOpen(true);
     setDetailLoading(true);
@@ -159,16 +213,20 @@ export const SecurityGroupsPage: React.FC = () => {
     }
   };
 
+  const isGcpNgfw = activeGroup?.resourceKind === 'gcp_ngfw_policy';
+  const priorityMin = isGcpNgfw ? 0 : 1;
+  const priorityMax = isGcpNgfw ? 2147483643 : 100;
+  const defaultPriority = isGcpNgfw ? 1000 : 1;
+
   const openAddRuleModal = () => {
     addRuleForm.resetFields();
     addRuleForm.setFieldsValue({
       direction: 'inbound',
       action: 'allow',
-      protocol: 'tcp',
-      portRange: '22',
-      priority: 1,
+      priority: defaultPriority,
       description: '',
     });
+    setAddProtocolRows([createProtocolRow('tcp', '22')]);
     setCidrList([]);
     setCidrInput('');
     setAddRuleOpen(true);
@@ -183,8 +241,6 @@ export const SecurityGroupsPage: React.FC = () => {
   const handleAddRulesSubmit = async (values: {
     direction: 'inbound' | 'outbound';
     action: 'allow' | 'drop';
-    protocol: string;
-    portRange: string;
     priority?: number;
     description?: string;
   }) => {
@@ -197,11 +253,12 @@ export const SecurityGroupsPage: React.FC = () => {
       finalCidrs.push('0.0.0.0/0');
     }
 
+    const { protocol, portRange } = serializeProtocolRows(addProtocolRows);
     const commands: AddRuleCommand[] = finalCidrs.map((cidr) => ({
       direction: values.direction,
       action: values.action,
-      protocol: values.protocol,
-      portRange: values.portRange || 'all',
+      protocol,
+      portRange,
       cidr,
       priority: values.priority,
       description: values.description,
@@ -238,29 +295,65 @@ export const SecurityGroupsPage: React.FC = () => {
     }
   };
 
+  const handleToggleRule = async (rule: SecurityGroupRule, enabled: boolean) => {
+    if (!activeGroup) return;
+    const groupId = activeGroup.id;
+    const toggleKey = `${groupId}:${rule.ruleId}`;
+    setTogglingRuleKeys((prev) => {
+      const next = new Set(prev);
+      next.add(toggleKey);
+      return next;
+    });
+    try {
+      const res = await api.securityGroups.toggleRule(groupId, rule.ruleId, enabled);
+      setActiveGroup((prev) => {
+        if (!prev || prev.id !== res.group.id) return prev;
+        return res.group.syncedAt >= prev.syncedAt ? res.group : prev;
+      });
+      setWarnings(res.warnings);
+      message.success(enabled ? '规则已启用' : '规则已禁用');
+      await loadAll();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '切换规则状态失败');
+    } finally {
+      setTogglingRuleKeys((prev) => {
+        if (!prev.has(toggleKey)) return prev;
+        const next = new Set(prev);
+        next.delete(toggleKey);
+        return next;
+      });
+    }
+  };
+
   const openEditRuleModal = (rule: SecurityGroupRule) => {
     setEditingRule(rule);
+    setEditProtocolRows(parseRuleToProtocolRows(rule.protocol, rule.portRange));
     editRuleForm.resetFields();
     editRuleForm.setFieldsValue({
       direction: rule.direction,
       action: rule.action,
-      protocol: rule.protocol.toLowerCase(),
-      portRange: rule.portRange || 'all',
       cidr: rule.cidr || (rule.ipVersion === 'ipv6' ? '::/0' : '0.0.0.0/0'),
       priority: rule.priority ?? 1,
       description: rule.description ?? '',
     });
   };
 
-  const handleEditRuleSubmit = async (values: AddRuleCommand) => {
+  const handleEditRuleSubmit = async (values: {
+    direction: 'inbound' | 'outbound';
+    action: 'allow' | 'drop';
+    cidr: string;
+    priority?: number;
+    description?: string;
+  }) => {
     if (!activeGroup || !editingRule) return;
+    const { protocol, portRange } = serializeProtocolRows(editProtocolRows);
     setSavingRule(true);
     try {
       const res = await api.securityGroups.updateRule(activeGroup.id, editingRule.ruleId, {
         direction: editingRule.direction,
         action: values.action,
-        protocol: values.protocol,
-        portRange: values.portRange || 'all',
+        protocol,
+        portRange,
         cidr: values.cidr?.trim() || '0.0.0.0/0',
         priority: values.priority,
         description: values.description,
@@ -389,7 +482,7 @@ export const SecurityGroupsPage: React.FC = () => {
       width: 200,
       render: (_, record) => (
         <Space orientation="vertical" size={2}>
-          <Tag color={record.providerType === 'ph24' ? 'purple' : 'orange'} variant="filled">
+          <Tag color={getProviderMeta(record.providerType).color} variant="filled">
             {kindLabel(record.resourceKind)}
           </Tag>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -446,17 +539,36 @@ export const SecurityGroupsPage: React.FC = () => {
     {
       title: '方向',
       dataIndex: 'direction',
-      width: 90,
+      width: 76,
       render: (val: string) => (
         <Tag color={val === 'inbound' ? 'blue' : 'cyan'} variant="filled">
           {val === 'inbound' ? '入站' : '出站'}
         </Tag>
       ),
     },
+    ...(isGcpNgfw
+      ? [
+          {
+            title: '状态',
+            dataIndex: 'disabled',
+            width: 86,
+            render: (_: unknown, record: SecurityGroupRule) => (
+              <Switch
+                size="small"
+                checked={!record.disabled}
+                loading={isRulePending(record.ruleId)}
+                checkedChildren="启用"
+                unCheckedChildren="禁用"
+                onChange={(checked) => void handleToggleRule(record, checked)}
+              />
+            ),
+          },
+        ]
+      : []),
     {
       title: '策略',
       dataIndex: 'action',
-      width: 85,
+      width: 88,
       render: (val: string) => (
         <Tag color={val === 'allow' ? 'success' : 'error'} variant="filled">
           {val.toUpperCase()}
@@ -465,54 +577,110 @@ export const SecurityGroupsPage: React.FC = () => {
     },
     {
       title: '协议 / 端口',
-      width: 130,
-      render: (_, record) => (
-        <Typography.Text code>
-          {`${record.protocol.toUpperCase()}/${record.portRange}`}
-        </Typography.Text>
-      ),
+      width: 185,
+      render: (_, record) => {
+        if (record.protocol.toLowerCase() === 'multi') {
+          const rows = parseRuleToProtocolRows(record.protocol, record.portRange);
+          return (
+            <Space orientation="vertical" size={2}>
+              {rows.map((row) => (
+                <Typography.Text key={row.key} code>
+                  {`${row.protocol.toUpperCase()}/${row.ports || 'all'}`}
+                </Typography.Text>
+              ))}
+            </Space>
+          );
+        }
+        return (
+          <Typography.Text code style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>
+            {`${record.protocol.toUpperCase()}/${record.portRange}`}
+          </Typography.Text>
+        );
+      },
     },
     {
       title: '源 / 目的 CIDR',
+      width: 220,
       render: (_, record) => {
         if (record.remoteGroup) {
-          return <Tag color="purple">源组: {record.remoteGroup}</Tag>;
+          return <Tag color="purple">匹配: {record.remoteGroup}</Tag>;
         }
-        const cidr = record.cidr || 'any';
-        if (cidr === 'any' || cidr === '0.0.0.0/0' || cidr === '::/0') {
-          return <Tag>{cidr}</Tag>;
+        const rawCidr = record.cidr || 'any';
+        const cidrs = rawCidr
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (cidrs.length <= 1) {
+          const single = cidrs[0] || 'any';
+          if (single === 'any' || single === '0.0.0.0/0' || single === '::/0') {
+            return <Tag>{single}</Tag>;
+          }
+          return <IpWithFlag ip={single} countryCode={record.countryCode} countryName={record.countryName} copyable />;
         }
-        return <IpWithFlag ip={cidr} countryCode={record.countryCode} countryName={record.countryName} copyable />;
+        return (
+          <Space orientation="vertical" size={2}>
+            {cidrs.map((c, idx) =>
+              c === 'any' || c === '0.0.0.0/0' || c === '::/0' ? (
+                <Tag key={c}>{c}</Tag>
+              ) : (
+                <IpWithFlag
+                  key={c}
+                  ip={c}
+                  countryCode={idx === 0 ? record.countryCode : null}
+                  countryName={idx === 0 ? record.countryName : null}
+                  copyable
+                />
+              ),
+            )}
+          </Space>
+        );
       },
     },
     {
       title: '优先级',
       dataIndex: 'priority',
-      width: 80,
+      width: 90,
       render: (v: number | null) => v ?? '-',
     },
     {
       title: '备注',
       dataIndex: 'description',
+      width: 170,
       render: (v: string | null) => v || '-',
     },
     {
       title: '操作',
-      width: 110,
-      render: (_, record) => (
-        <Space size={4}>
-          <Button
-            size="small"
-            icon={<EditOutlined />}
-            disabled={Boolean(record.remoteGroup)}
-            title={record.remoteGroup ? '暂不支持编辑源安全组规则' : '编辑规则'}
-            onClick={() => openEditRuleModal(record)}
-          />
-          <Popconfirm title="确认删除该规则？" onConfirm={() => void handleDeleteRule(record)}>
-            <Button size="small" danger icon={<DeleteOutlined />} />
-          </Popconfirm>
-        </Space>
-      ),
+      width: 96,
+      fixed: 'right',
+      render: (_, record) => {
+        const rulePending = isRulePending(record.ruleId);
+        const unsupportedAction = record.action !== 'allow' && record.action !== 'drop';
+        const editDisabled = Boolean(record.remoteGroup) || unsupportedAction || rulePending;
+        const editTitle = rulePending
+          ? '规则变更处理中，请稍候'
+          : record.remoteGroup
+            ? '暂不支持编辑源组/FQDN/标签等非IP匹配规则'
+            : unsupportedAction
+              ? `暂不支持编辑 ${record.action.toUpperCase()} 动作类型规则`
+              : '编辑规则';
+        return (
+          <Space size={4}>
+            <Tooltip title={editTitle}>
+              <span>
+                <Button
+                  size="small"
+                  icon={<EditOutlined />}
+                  disabled={editDisabled}
+                  onClick={() => openEditRuleModal(record)}
+                />
+              </span>
+            </Tooltip>
+            <Popconfirm title="确认删除该规则？" disabled={rulePending} onConfirm={() => void handleDeleteRule(record)}>
+              <Button size="small" danger icon={<DeleteOutlined />} disabled={rulePending} />
+            </Popconfirm>
+          </Space>
+        );
+      },
     },
   ];
 
@@ -589,14 +757,11 @@ export const SecurityGroupsPage: React.FC = () => {
                     />
                     <Select
                       allowClear
-                      style={{ width: 130 }}
+                      style={{ width: 140 }}
                       placeholder="全部厂商"
                       value={providerType}
                       onChange={(v: ProviderType | undefined) => setProviderType(v)}
-                      options={[
-                        { label: 'ph24.io', value: 'ph24' },
-                        { label: '阿里云 ECS', value: 'aliyun_ecs' },
-                      ]}
+                      options={PROVIDER_FILTER_OPTIONS}
                     />
                     {serverId && (
                       <Tag
@@ -666,7 +831,7 @@ export const SecurityGroupsPage: React.FC = () => {
           activeGroup ? (
             <Space>
               <span>{activeGroup.name}</span>
-              <Tag color={activeGroup.providerType === 'ph24' ? 'purple' : 'orange'}>
+              <Tag color={getProviderMeta(activeGroup.providerType).color}>
                 {kindLabel(activeGroup.resourceKind)}
               </Tag>
             </Space>
@@ -676,7 +841,8 @@ export const SecurityGroupsPage: React.FC = () => {
         }
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        size="large"
+        size="min(1120px, 92vw)"
+        resizable
         extra={
           <Space>
             <Button icon={<SyncOutlined />} loading={detailLoading} onClick={() => void handleRefreshGroup()}>
@@ -738,6 +904,8 @@ export const SecurityGroupsPage: React.FC = () => {
             dataSource={filteredRules}
             pagination={false}
             size="small"
+            scroll={{ x: 'max-content' }}
+            onRow={(record) => (record.disabled ? { style: { opacity: 0.58 } } : {})}
           />
         </Space>
       </Drawer>
@@ -749,7 +917,7 @@ export const SecurityGroupsPage: React.FC = () => {
         onOk={() => void addRuleForm.submit()}
         confirmLoading={addingRules}
         okText="提交到云端"
-        width={620}
+        width={680}
         destroyOnHidden
       >
         <Form form={addRuleForm} layout="vertical" onFinish={handleAddRulesSubmit}>
@@ -776,37 +944,24 @@ export const SecurityGroupsPage: React.FC = () => {
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="protocol" label="协议" rules={[{ required: true }]}>
-                <Select
-                  options={[
-                    { label: 'TCP', value: 'tcp' },
-                    { label: 'UDP', value: 'udp' },
-                    { label: 'ICMP', value: 'icmp' },
-                    { label: 'ICMPv6', value: 'icmpv6' },
-                    { label: 'ALL', value: 'all' },
-                  ]}
+              <Form.Item
+                name="priority"
+                label="优先级"
+                tooltip={`允许范围：${priorityMin} ~ ${priorityMax}`}
+              >
+                <InputNumber
+                  min={priorityMin}
+                  max={priorityMax}
+                  placeholder={`${priorityMin} - ${priorityMax}`}
+                  style={{ width: '100%' }}
                 />
               </Form.Item>
             </Col>
           </Row>
 
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="portRange" label="端口 / 范围（如 22、8000-8100 或 all）">
-                <Input placeholder="22 或 8000-8100" />
-              </Form.Item>
-            </Col>
-            <Col span={6}>
-              <Form.Item name="priority" label="优先级 (1-100)">
-                <InputNumber min={1} max={100} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col span={6}>
-              <Form.Item name="description" label="备注">
-                <Input placeholder="SSH / Web" />
-              </Form.Item>
-            </Col>
-          </Row>
+          <Form.Item name="description" label="备注">
+            <Input placeholder="可选规则备注（如 SSH / Web）" />
+          </Form.Item>
 
           <Form.Item label="源 / 目的 IP 或 CIDR（支持同时添加多个 IP）">
             <Space orientation="vertical" size="small" style={{ width: '100%' }}>
@@ -857,6 +1012,12 @@ export const SecurityGroupsPage: React.FC = () => {
               </Card>
             </Space>
           </Form.Item>
+
+          <ProtocolRulesTable
+            value={addProtocolRows}
+            onChange={setAddProtocolRows}
+            allowMultiple={isGcpNgfw}
+          />
         </Form>
       </Modal>
 
@@ -867,7 +1028,7 @@ export const SecurityGroupsPage: React.FC = () => {
         onOk={() => void editRuleForm.submit()}
         confirmLoading={savingRule}
         okText="保存修改"
-        width={600}
+        width={680}
         destroyOnHidden
       >
         <Form form={editRuleForm} layout="vertical" onFinish={handleEditRuleSubmit}>
@@ -895,43 +1056,31 @@ export const SecurityGroupsPage: React.FC = () => {
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="protocol" label="协议" rules={[{ required: true }]}>
-                <Select
-                  options={[
-                    { label: 'TCP', value: 'tcp' },
-                    { label: 'UDP', value: 'udp' },
-                    { label: 'ICMP', value: 'icmp' },
-                    { label: 'ICMPv6', value: 'icmpv6' },
-                    { label: 'ALL', value: 'all' },
-                  ]}
+              <Form.Item
+                name="priority"
+                label="优先级"
+                tooltip={`允许范围：${priorityMin} ~ ${priorityMax}`}
+              >
+                <InputNumber
+                  min={priorityMin}
+                  max={priorityMax}
+                  disabled={isGcpNgfw}
+                  placeholder={`${priorityMin} - ${priorityMax}`}
+                  style={{ width: '100%' }}
                 />
               </Form.Item>
             </Col>
           </Row>
 
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="portRange" label="端口 / 范围（如 22、8000-8100 或 all）">
-                <Input placeholder="22 或 8000-8100" />
-              </Form.Item>
-            </Col>
-            <Col span={6}>
-              <Form.Item name="priority" label="优先级 (1-100)">
-                <InputNumber min={1} max={100} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col span={6}>
-              <Form.Item name="description" label="备注">
-                <Input placeholder="SSH / Web" />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Form.Item name="cidr" label="源 / 目的 IP 或 CIDR" rules={[{ required: true, message: '请输入 CIDR 或 any' }]}>
-            <Input placeholder="例如 0.0.0.0/0 或 1.2.3.4/32" />
+          <Form.Item name="description" label="备注">
+            <Input placeholder="可选规则备注（如 SSH / Web）" />
           </Form.Item>
 
-          <Card size="small" title="快速替换为当前出口 IP">
+          <Form.Item name="cidr" label="源 / 目的 IP 或 CIDR" rules={[{ required: true, message: '请输入 CIDR 或 any' }]}>
+            <Input placeholder="例如 0.0.0.0/0 或 1.2.3.4/32（多网段用逗号分隔）" />
+          </Form.Item>
+
+          <Card size="small" title="快速替换为当前出口 IP" style={{ marginBottom: 16 }}>
             <VisitorIpPills
               ips={visitorIps}
               detecting={detectingVisitorIps}
@@ -939,6 +1088,12 @@ export const SecurityGroupsPage: React.FC = () => {
               onSelectIp={(cidr) => editRuleForm.setFieldValue('cidr', cidr)}
             />
           </Card>
+
+          <ProtocolRulesTable
+            value={editProtocolRows}
+            onChange={setEditProtocolRows}
+            allowMultiple={isGcpNgfw}
+          />
         </Form>
       </Modal>
 

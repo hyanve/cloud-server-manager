@@ -292,6 +292,9 @@ public class CsmProperties {
 
     public static class Providers {
         private String ph24BaseUrl = "https://ph24.io/api/v1";
+        private String gcpComputeBaseUrl = "https://compute.googleapis.com/compute/v1";
+        private String gcpTokenUriOverride = "";
+        private long gcpOperationPollTimeoutMs = 15000L;
 
         public String getPh24BaseUrl() {
             return ph24BaseUrl;
@@ -299,6 +302,30 @@ public class CsmProperties {
 
         public void setPh24BaseUrl(String ph24BaseUrl) {
             this.ph24BaseUrl = ph24BaseUrl;
+        }
+
+        public String getGcpComputeBaseUrl() {
+            return gcpComputeBaseUrl;
+        }
+
+        public void setGcpComputeBaseUrl(String gcpComputeBaseUrl) {
+            this.gcpComputeBaseUrl = gcpComputeBaseUrl;
+        }
+
+        public String getGcpTokenUriOverride() {
+            return gcpTokenUriOverride;
+        }
+
+        public void setGcpTokenUriOverride(String gcpTokenUriOverride) {
+            this.gcpTokenUriOverride = gcpTokenUriOverride;
+        }
+
+        public long getGcpOperationPollTimeoutMs() {
+            return gcpOperationPollTimeoutMs;
+        }
+
+        public void setGcpOperationPollTimeoutMs(long gcpOperationPollTimeoutMs) {
+            this.gcpOperationPollTimeoutMs = gcpOperationPollTimeoutMs;
         }
     }
 

@@ -323,6 +323,11 @@ export const api = {
         method: 'DELETE',
       });
     },
+    toggleRule: (id: string, ruleId: string, enabled: boolean) =>
+      request<RuleOperationResult>(`/api/v1/security-groups/${id}/rules/toggle`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ruleId, enabled }),
+      }),
   },
 
   rulePresets: {

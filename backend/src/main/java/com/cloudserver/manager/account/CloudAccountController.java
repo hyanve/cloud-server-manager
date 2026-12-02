@@ -111,12 +111,13 @@ public class CloudAccountController {
             String apiToken,
             String accessKeyId,
             String accessKeySecret,
+            String serviceAccountJson,
             List<String> regions,
             Boolean enabled
     ) {
         CloudAccountService.SaveAccountRequest toServiceRequest(String id) {
             return new CloudAccountService.SaveAccountRequest(
-                    id, name, providerType, proxyId, projectId, apiToken, accessKeyId, accessKeySecret, regions, enabled
+                    id, name, providerType, proxyId, projectId, apiToken, accessKeyId, accessKeySecret, serviceAccountJson, regions, enabled
             );
         }
     }

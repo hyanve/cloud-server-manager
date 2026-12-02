@@ -26,6 +26,8 @@ import com.cloudserver.manager.ssh.mapper.SshCredentialMapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -40,6 +42,8 @@ import java.util.UUID;
 
 @Service
 public class CloudSyncService {
+
+    private static final Logger log = LoggerFactory.getLogger(CloudSyncService.class);
 
     private final CloudAccountService accountService;
     private final CloudAccountMapper accountMapper;
@@ -81,6 +85,7 @@ public class CloudSyncService {
         CloudAccountEntity account = accountService.requireEntity(accountId);
         ProviderContext ctx = accountService.buildProviderContext(account);
         CloudProviderSpi spi = providerRegistry.get(ctx.providerType());
+        log.info("Syncing cloud account: id={}, name={}, provider={}", accountId, account.getName(), account.getProviderType());
 
         long now = System.currentTimeMillis();
         CloudProviderSpi.SyncResult result;
@@ -88,6 +93,8 @@ public class CloudSyncService {
             result = spi.syncAll(ctx);
         } catch (Exception ex) {
             String errMsg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+            log.error("Cloud account sync failed: id={}, name={}, provider={}, error={}",
+                    accountId, account.getName(), account.getProviderType(), errMsg, ex);
             accountMapper.update(
                     null,
                     new LambdaUpdateWrapper<CloudAccountEntity>()
@@ -158,6 +165,8 @@ public class CloudSyncService {
                 )
         );
 
+        log.info("Cloud account sync succeeded: id={}, name={}, provider={}, servers={}, securityGroups={}",
+                accountId, account.getName(), account.getProviderType(), result.servers().size(), result.securityGroups().size());
         return new AccountSyncSummary(accountId, account.getName(), result.servers().size(), result.securityGroups().size(), now);
     }
 
@@ -216,6 +225,8 @@ public class CloudSyncService {
         ProviderContext ctx = accountService.buildProviderContext(account);
         CloudProviderSpi spi = providerRegistry.get(ctx.providerType());
 
+        log.info("Executing server power action: serverId={}, remoteId={}, provider={}, action={}",
+                serverId, existing.getRemoteId(), existing.getProviderType(), action.getValue());
         spi.executePowerAction(ctx, existing.getResourceKind(), existing.getRemoteId(), existing.getRegion(), action);
 
         auditService.record(

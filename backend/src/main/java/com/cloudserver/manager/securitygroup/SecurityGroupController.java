@@ -12,6 +12,7 @@ import jakarta.validation.constraints.NotNull;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -100,6 +101,22 @@ public class SecurityGroupController {
         ));
     }
 
+    @PatchMapping("/{id}/rules/toggle")
+    public ApiResponse<SecurityGroupService.RuleOperationView> toggleRule(
+            @AuthenticationPrincipal AuthenticatedUser authUser,
+            @PathVariable String id,
+            @Valid @RequestBody ToggleRuleBody body,
+            HttpServletRequest request
+    ) {
+        return ApiResponse.ok(sgService.toggleRuleEnabled(
+                id,
+                body.ruleId(),
+                body.enabled(),
+                authUser.userId(),
+                ClientIpResolver.resolve(request)
+        ));
+    }
+
     public record AddRulesBody(
             @NotEmpty(message = "Rules list must not be empty")
             List<AddRuleCommand> rules
@@ -111,6 +128,14 @@ public class SecurityGroupController {
             String ruleId,
             @NotNull(message = "rule is required")
             AddRuleCommand rule
+    ) {
+    }
+
+    public record ToggleRuleBody(
+            @NotBlank(message = "ruleId is required")
+            String ruleId,
+            @NotNull(message = "enabled is required")
+            Boolean enabled
     ) {
     }
 }

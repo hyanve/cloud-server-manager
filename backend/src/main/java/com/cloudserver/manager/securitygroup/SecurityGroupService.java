@@ -21,15 +21,23 @@ import com.cloudserver.manager.securitygroup.mapper.SecurityGroupMapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 @Service
 public class SecurityGroupService {
+
+    private static final Logger log = LoggerFactory.getLogger(SecurityGroupService.class);
 
     private final SecurityGroupMapper sgMapper;
     private final CloudAccountMapper accountMapper;
@@ -39,6 +47,8 @@ public class SecurityGroupService {
     private final GeoIpService geoIpService;
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
+    private final ConcurrentHashMap<String, ReentrantLock> groupLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicInteger>> pendingRuleCounts = new ConcurrentHashMap<>();
 
     public SecurityGroupService(
             SecurityGroupMapper sgMapper,
@@ -102,6 +112,8 @@ public class SecurityGroupService {
         CloudAccountEntity account = accountService.requireEntity(existing.getAccountId());
         ProviderContext ctx = accountService.buildProviderContext(account);
         CloudProviderSpi spi = providerRegistry.get(ctx.providerType());
+        log.info("Refreshing security group: id={}, remoteId={}, provider={}, kind={}",
+                id, existing.getRemoteId(), existing.getProviderType(), existing.getResourceKind());
 
         SyncedSecurityGroup refreshed = spi.refreshSecurityGroup(ctx, existing.getResourceKind(), existing.getRemoteId(), existing.getRegion());
         SecurityGroupEntity updated = persistRefreshed(existing, account, refreshed);
@@ -112,33 +124,19 @@ public class SecurityGroupService {
         if (commands == null || commands.isEmpty()) {
             throw new BizException(ErrorCode.BAD_REQUEST, "At least one rule is required");
         }
-        SecurityGroupEntity existing = requireEntity(id);
-        CloudAccountEntity account = accountService.requireEntity(existing.getAccountId());
-        ProviderContext ctx = accountService.buildProviderContext(account);
-        CloudProviderSpi spi = providerRegistry.get(ctx.providerType());
-
-        RuleOperationResult opResult = spi.addRules(
-                ctx,
-                existing.getResourceKind(),
-                existing.getRemoteId(),
-                existing.getRegion(),
-                commands
-        );
-
-        SecurityGroupEntity updated = persistRefreshed(existing, account, opResult.refreshedGroup());
-        auditService.record(
+        LockedMutationOutcome outcome = withGroupLock(id, () -> executeLockedMutation(
+                id,
                 userId,
-                "sg.rules.added",
-                "security_group",
-                existing.getRemoteId(),
                 clientIp,
-                Map.of(
-                        "groupName", existing.getName(),
-                        "provider", existing.getProviderType(),
-                        "addedCount", commands.size()
-                )
-        );
-        return new RuleOperationView(toDetailView(updated, account.getName()), opResult.warnings());
+                "sg.rules.added",
+                Map.of("addedCount", commands.size()),
+                (existing, ctx, spi) -> {
+                    log.info("Adding {} rule(s) to security group: id={}, remoteId={}, provider={}",
+                            commands.size(), id, existing.getRemoteId(), existing.getProviderType());
+                    return spi.addRules(ctx, existing.getResourceKind(), existing.getRemoteId(), existing.getRegion(), commands);
+                }
+        ));
+        return new RuleOperationView(toDetailView(outcome.updated(), outcome.accountName()), outcome.warnings());
     }
 
     public RuleOperationView updateRule(String id, String ruleId, AddRuleCommand command, String userId, String clientIp) {
@@ -148,68 +146,130 @@ public class SecurityGroupService {
         if (command == null) {
             throw new BizException(ErrorCode.BAD_REQUEST, "rule is required");
         }
-        SecurityGroupEntity existing = requireEntity(id);
-        CloudAccountEntity account = accountService.requireEntity(existing.getAccountId());
-        ProviderContext ctx = accountService.buildProviderContext(account);
-        CloudProviderSpi spi = providerRegistry.get(ctx.providerType());
-
-        RuleOperationResult opResult = spi.updateRule(
-                ctx,
-                existing.getResourceKind(),
-                existing.getRemoteId(),
-                existing.getRegion(),
-                ruleId,
-                command
-        );
-
-        SecurityGroupEntity updated = persistRefreshed(existing, account, opResult.refreshedGroup());
-        auditService.record(
+        LockedMutationOutcome outcome = withPendingRule(id, ruleId, () -> withGroupLock(id, () -> executeLockedMutation(
+                id,
                 userId,
-                "sg.rule.updated",
-                "security_group",
-                existing.getRemoteId(),
                 clientIp,
-                Map.of(
-                        "groupName", existing.getName(),
-                        "provider", existing.getProviderType(),
-                        "ruleId", ruleId
-                )
-        );
-        return new RuleOperationView(toDetailView(updated, account.getName()), opResult.warnings());
+                "sg.rule.updated",
+                Map.of("ruleId", ruleId),
+                (existing, ctx, spi) -> {
+                    log.info("Updating rule in security group: id={}, remoteId={}, provider={}, ruleId={}",
+                            id, existing.getRemoteId(), existing.getProviderType(), ruleId);
+                    return spi.updateRule(ctx, existing.getResourceKind(), existing.getRemoteId(), existing.getRegion(), ruleId, command);
+                }
+        )));
+        return new RuleOperationView(toDetailView(outcome.updated(), outcome.accountName()), outcome.warnings());
     }
 
     public RuleOperationView deleteRule(String id, String direction, String ruleId, String userId, String clientIp) {
         if (ruleId == null || ruleId.isBlank()) {
             throw new BizException(ErrorCode.BAD_REQUEST, "ruleId is required");
         }
+        LockedMutationOutcome outcome = withPendingRule(id, ruleId, () -> withGroupLock(id, () -> executeLockedMutation(
+                id,
+                userId,
+                clientIp,
+                "sg.rule.deleted",
+                Map.of("ruleId", ruleId),
+                (existing, ctx, spi) -> {
+                    log.info("Deleting rule in security group: id={}, remoteId={}, provider={}, direction={}, ruleId={}",
+                            id, existing.getRemoteId(), existing.getProviderType(), direction, ruleId);
+                    return spi.deleteRule(ctx, existing.getResourceKind(), existing.getRemoteId(), existing.getRegion(), direction, ruleId);
+                }
+        )));
+        return new RuleOperationView(toDetailView(outcome.updated(), outcome.accountName()), outcome.warnings());
+    }
+
+    public RuleOperationView toggleRuleEnabled(
+            String id,
+            String ruleId,
+            boolean enabled,
+            String userId,
+            String clientIp
+    ) {
+        if (ruleId == null || ruleId.isBlank()) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "ruleId is required");
+        }
+        LockedMutationOutcome outcome = withPendingRule(id, ruleId, () -> withGroupLock(id, () -> executeLockedMutation(
+                id,
+                userId,
+                clientIp,
+                "sg.rule.toggled",
+                Map.of("ruleId", ruleId, "enabled", enabled),
+                (existing, ctx, spi) -> {
+                    log.info("Toggling rule in security group: id={}, remoteId={}, provider={}, ruleId={}, enabled={}",
+                            id, existing.getRemoteId(), existing.getProviderType(), ruleId, enabled);
+                    return spi.toggleRuleEnabled(ctx, existing.getResourceKind(), existing.getRemoteId(), existing.getRegion(), ruleId, enabled);
+                }
+        )));
+        return new RuleOperationView(toDetailView(outcome.updated(), outcome.accountName()), outcome.warnings());
+    }
+
+    private <T> T withPendingRule(String groupId, String ruleId, Supplier<T> action) {
+        ConcurrentHashMap<String, AtomicInteger> ruleMap =
+                pendingRuleCounts.computeIfAbsent(groupId, k -> new ConcurrentHashMap<>());
+        ruleMap.computeIfAbsent(ruleId, k -> new AtomicInteger(0)).incrementAndGet();
+        try {
+            return action.get();
+        } finally {
+            ruleMap.computeIfPresent(ruleId, (k, count) -> count.decrementAndGet() <= 0 ? null : count);
+        }
+    }
+
+    private List<String> getPendingRuleIds(String groupId) {
+        ConcurrentHashMap<String, AtomicInteger> ruleMap = pendingRuleCounts.get(groupId);
+        if (ruleMap == null || ruleMap.isEmpty()) {
+            return List.of();
+        }
+        return ruleMap.entrySet().stream()
+                .filter(e -> e.getValue().get() > 0)
+                .map(Map.Entry::getKey)
+                .sorted()
+                .toList();
+    }
+
+    private <T> T withGroupLock(String groupId, Supplier<T> action) {
+        ReentrantLock lock = groupLocks.computeIfAbsent(groupId, k -> new ReentrantLock(true));
+        lock.lock();
+        try {
+            return action.get();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private LockedMutationOutcome executeLockedMutation(
+            String id,
+            String userId,
+            String clientIp,
+            String auditAction,
+            Map<String, Object> extraAuditDetail,
+            RuleMutationCallback callback
+    ) {
         SecurityGroupEntity existing = requireEntity(id);
         CloudAccountEntity account = accountService.requireEntity(existing.getAccountId());
         ProviderContext ctx = accountService.buildProviderContext(account);
         CloudProviderSpi spi = providerRegistry.get(ctx.providerType());
 
-        RuleOperationResult opResult = spi.deleteRule(
-                ctx,
-                existing.getResourceKind(),
-                existing.getRemoteId(),
-                existing.getRegion(),
-                direction,
-                ruleId
-        );
-
+        RuleOperationResult opResult = callback.execute(existing, ctx, spi);
         SecurityGroupEntity updated = persistRefreshed(existing, account, opResult.refreshedGroup());
-        auditService.record(
-                userId,
-                "sg.rule.deleted",
-                "security_group",
-                existing.getRemoteId(),
-                clientIp,
-                Map.of(
-                        "groupName", existing.getName(),
-                        "provider", existing.getProviderType(),
-                        "ruleId", ruleId
-                )
-        );
-        return new RuleOperationView(toDetailView(updated, account.getName()), opResult.warnings());
+
+        Map<String, Object> auditDetail = new LinkedHashMap<>();
+        auditDetail.put("groupName", existing.getName());
+        auditDetail.put("provider", existing.getProviderType());
+        if (extraAuditDetail != null) {
+            auditDetail.putAll(extraAuditDetail);
+        }
+        auditService.record(userId, auditAction, "security_group", existing.getRemoteId(), clientIp, auditDetail);
+        return new LockedMutationOutcome(updated, account.getName(), opResult.warnings());
+    }
+
+    private record LockedMutationOutcome(SecurityGroupEntity updated, String accountName, List<String> warnings) {
+    }
+
+    @FunctionalInterface
+    private interface RuleMutationCallback {
+        RuleOperationResult execute(SecurityGroupEntity existing, ProviderContext ctx, CloudProviderSpi spi);
     }
 
     private SecurityGroupEntity persistRefreshed(
@@ -268,7 +328,8 @@ public class SecurityGroupService {
                 g.getDefaultOutboundPolicy(),
                 rules,
                 readStringList(g.getBoundServerIdsJson()),
-                g.getSyncedAt()
+                g.getSyncedAt(),
+                getPendingRuleIds(g.getId())
         );
     }
 
@@ -297,7 +358,8 @@ public class SecurityGroupService {
                 countryName,
                 r.remoteGroup(),
                 r.priority(),
-                r.description()
+                r.description(),
+                Boolean.TRUE.equals(r.disabled())
         );
     }
 
@@ -361,7 +423,8 @@ public class SecurityGroupService {
             String countryName,
             String remoteGroup,
             Integer priority,
-            String description
+            String description,
+            boolean disabled
     ) {
     }
 
@@ -379,7 +442,8 @@ public class SecurityGroupService {
             String defaultOutboundPolicy,
             List<SecurityGroupRuleView> rules,
             List<String> boundServerIds,
-            long syncedAt
+            long syncedAt,
+            List<String> pendingRuleIds
     ) {
     }
 

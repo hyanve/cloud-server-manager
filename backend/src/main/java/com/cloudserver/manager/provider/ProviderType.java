@@ -7,7 +7,8 @@ import java.util.Locale;
 
 public enum ProviderType {
     PH24("ph24"),
-    ALIYUN_ECS("aliyun_ecs");
+    ALIYUN_ECS("aliyun_ecs"),
+    GCP("gcp");
 
     private final String value;
 

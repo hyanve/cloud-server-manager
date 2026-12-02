@@ -12,6 +12,7 @@ import com.cloudserver.manager.provider.ProviderContext;
 import com.cloudserver.manager.provider.ProviderRegistry;
 import com.cloudserver.manager.provider.ProviderType;
 import com.cloudserver.manager.provider.RegionOption;
+import com.cloudserver.manager.provider.gcp.GcpServiceAccountParser;
 import com.cloudserver.manager.proxy.ProxyService;
 import com.cloudserver.manager.vault.VaultService;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -71,7 +72,7 @@ public class CloudAccountService {
         String proxyId = resolveProxyId(providerType, req.proxyId());
 
         Map<String, String> credentials = normalizeAndValidateCredentials(providerType, req, null);
-        Map<String, Object> scope = normalizeAndValidateScope(providerType, req);
+        Map<String, Object> scope = normalizeAndValidateScope(providerType, req, credentials);
 
         String id = UUID.randomUUID().toString();
         long now = System.currentTimeMillis();
@@ -109,7 +110,7 @@ public class CloudAccountService {
         String proxyId = resolveProxyId(providerType, req.proxyId());
         Map<String, String> existingCreds = decryptCredentials(existing);
         Map<String, String> nextCreds = normalizeAndValidateCredentials(providerType, req, existingCreds);
-        Map<String, Object> scope = normalizeAndValidateScope(providerType, req);
+        Map<String, Object> scope = normalizeAndValidateScope(providerType, req, nextCreds);
 
         long now = System.currentTimeMillis();
         boolean nextEnabled = req.enabled() != null ? req.enabled() : Boolean.TRUE.equals(existing.getEnabled());
@@ -170,7 +171,7 @@ public class CloudAccountService {
             existingCreds = decryptCredentials(requireEntity(req.accountId()));
         }
         Map<String, String> creds = normalizeAndValidateCredentials(providerType, req, existingCreds);
-        Map<String, Object> scope = normalizeAndValidateScope(providerType, req);
+        Map<String, Object> scope = normalizeAndValidateScope(providerType, req, creds);
 
         ProviderContext ctx = new ProviderContext("draft", providerType, proxyId, creds, scope);
         CloudProviderSpi spi = providerRegistry.get(providerType);
@@ -214,12 +215,16 @@ public class CloudAccountService {
         ProviderType providerType = ProviderType.fromValue(entity.getProviderType());
         Map<String, String> creds = decryptCredentials(entity);
         Map<String, Object> scope = parseScope(entity.getScopeJson());
-        String proxyId = providerType == ProviderType.PH24 ? entity.getProxyId() : null;
+        String proxyId = supportsProxy(providerType) ? entity.getProxyId() : null;
         return new ProviderContext(entity.getId(), providerType, proxyId, creds, scope);
     }
 
+    private static boolean supportsProxy(ProviderType type) {
+        return type == ProviderType.PH24 || type == ProviderType.GCP;
+    }
+
     private String resolveProxyId(ProviderType type, String proxyId) {
-        if (type != ProviderType.PH24 || proxyId == null || proxyId.isBlank()) {
+        if (!supportsProxy(type) || proxyId == null || proxyId.isBlank()) {
             return null;
         }
         // Validate proxy exists
@@ -249,6 +254,29 @@ public class CloudAccountService {
             return Map.of("apiToken", token);
         }
 
+        if (type == ProviderType.GCP) {
+            if (req.serviceAccountJson() != null && !req.serviceAccountJson().isBlank()) {
+                var parsed = GcpServiceAccountParser.parse(objectMapper, req.serviceAccountJson());
+                Map<String, String> map = new LinkedHashMap<>();
+                map.put("clientEmail", parsed.clientEmail());
+                map.put("privateKey", parsed.privateKey());
+                if (parsed.privateKeyId() != null) {
+                    map.put("privateKeyId", parsed.privateKeyId());
+                }
+                map.put("tokenUri", parsed.tokenUri());
+                if (parsed.projectId() != null) {
+                    map.put("jsonProjectId", parsed.projectId());
+                }
+                return map;
+            }
+            if (existing != null
+                    && existing.get("clientEmail") != null && !existing.get("clientEmail").isBlank()
+                    && existing.get("privateKey") != null && !existing.get("privateKey").isBlank()) {
+                return existing;
+            }
+            throw new BizException(ErrorCode.BAD_REQUEST, "GCP Service Account JSON is required");
+        }
+
         String akId = nonBlankOrFallback(req.accessKeyId(), existing != null ? existing.get("accessKeyId") : null);
         String akSecret = nonBlankOrFallback(req.accessKeySecret(), existing != null ? existing.get("accessKeySecret") : null);
         if (akId == null || akSecret == null) {
@@ -257,12 +285,29 @@ public class CloudAccountService {
         return Map.of("accessKeyId", akId, "accessKeySecret", akSecret);
     }
 
-    private Map<String, Object> normalizeAndValidateScope(ProviderType type, SaveAccountRequest req) {
+    private Map<String, Object> normalizeAndValidateScope(
+            ProviderType type,
+            SaveAccountRequest req,
+            Map<String, String> credentials
+    ) {
         if (type == ProviderType.PH24) {
             if (req.projectId() == null || req.projectId().isBlank()) {
                 throw new BizException(ErrorCode.BAD_REQUEST, "ph24 Project ID (prj_...) is required");
             }
             return Map.of("projectId", req.projectId().trim());
+        }
+        if (type == ProviderType.GCP) {
+            String projectId = nonBlankOrFallback(
+                    req.projectId(),
+                    credentials != null ? credentials.get("jsonProjectId") : null
+            );
+            if (projectId == null) {
+                throw new BizException(
+                        ErrorCode.BAD_REQUEST,
+                        "GCP Project ID is required (either in Service Account JSON or Project ID field)"
+                );
+            }
+            return Map.of("projectId", projectId);
         }
         List<String> regions = req.regions() != null
                 ? req.regions().stream().map(String::trim).filter(s -> !s.isEmpty()).distinct().toList()
@@ -322,6 +367,8 @@ public class CloudAccountService {
             Map<String, String> creds = decryptCredentials(entity);
             if ("aliyun_ecs".equals(entity.getProviderType())) {
                 maskedIdentifier = maskMiddle(creds.get("accessKeyId"));
+            } else if ("gcp".equals(entity.getProviderType())) {
+                maskedIdentifier = maskEmail(creds.get("clientEmail"));
             } else {
                 maskedIdentifier = maskPrefix(creds.get("apiToken"));
             }
@@ -353,6 +400,16 @@ public class CloudAccountService {
         return val.substring(0, 8) + "****";
     }
 
+    private String maskEmail(String email) {
+        if (email == null || email.isBlank()) return "****";
+        int at = email.indexOf('@');
+        if (at <= 0) return maskPrefix(email);
+        String local = email.substring(0, at);
+        String domain = email.substring(at);
+        String prefix = local.length() <= 4 ? local : local.substring(0, 4);
+        return prefix + "****" + domain;
+    }
+
     private void ensureUniqueName(String name, String excludeId) {
         LambdaQueryWrapper<CloudAccountEntity> wrapper = new LambdaQueryWrapper<CloudAccountEntity>()
                 .eq(CloudAccountEntity::getName, name);
@@ -373,6 +430,7 @@ public class CloudAccountService {
             String apiToken,
             String accessKeyId,
             String accessKeySecret,
+            String serviceAccountJson,
             List<String> regions,
             Boolean enabled
     ) {

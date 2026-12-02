@@ -44,6 +44,7 @@ export const AUDIT_ACTION_MAP: Record<string, AuditActionMeta> = {
   'sg.rules.added': { label: '添加安全组规则', color: 'purple' },
   'sg.rule.updated': { label: '编辑安全组规则', color: 'blue' },
   'sg.rule.deleted': { label: '删除安全组规则', color: 'warning' },
+  'sg.rule.toggled': { label: '启停安全组规则', color: 'cyan' },
   'preset.created': { label: '新建规则预设', color: 'blue' },
   'preset.updated': { label: '更新规则预设', color: 'blue' },
   'preset.deleted': { label: '删除规则预设', color: 'warning' },

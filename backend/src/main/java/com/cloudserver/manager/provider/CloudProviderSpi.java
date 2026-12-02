@@ -1,5 +1,8 @@
 package com.cloudserver.manager.provider;
 
+import com.cloudserver.manager.common.BizException;
+import com.cloudserver.manager.common.ErrorCode;
+
 import java.util.List;
 
 public interface CloudProviderSpi {
@@ -43,6 +46,17 @@ public interface CloudProviderSpi {
             String direction,
             String ruleId
     );
+
+    default RuleOperationResult toggleRuleEnabled(
+            ProviderContext ctx,
+            String resourceKind,
+            String remoteGroupId,
+            String region,
+            String ruleId,
+            boolean enabled
+    ) {
+        throw new BizException(ErrorCode.BAD_REQUEST, "当前云厂商暂不支持单条规则启用/禁用");
+    }
 
     record SyncResult(List<SyncedServer> servers, List<SyncedSecurityGroup> securityGroups) {
     }

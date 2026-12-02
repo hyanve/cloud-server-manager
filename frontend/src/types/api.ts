@@ -168,7 +168,7 @@ export interface ProxyTestDraftPayload {
   testUrl?: string;
 }
 
-export type ProviderType = 'ph24' | 'aliyun_ecs';
+export type ProviderType = 'ph24' | 'aliyun_ecs' | 'gcp';
 
 export interface CloudAccount {
   id: string;
@@ -198,6 +198,7 @@ export interface SaveAccountPayload {
   apiToken?: string;
   accessKeyId?: string;
   accessKeySecret?: string;
+  serviceAccountJson?: string;
   regions?: string[];
   enabled?: boolean;
 }
@@ -227,7 +228,7 @@ export interface ServerInstance {
   accountId: string;
   accountName: string;
   providerType: ProviderType;
-  resourceKind: 'aliyun_ecs' | 'ph24_vps' | 'ph24_cloud';
+  resourceKind: 'aliyun_ecs' | 'ph24_vps' | 'ph24_cloud' | 'gcp_gce';
   remoteId: string;
   name: string;
   hostname: string | null;
@@ -259,7 +260,7 @@ export interface SecurityGroupSummary {
   accountId: string;
   accountName: string;
   providerType: ProviderType;
-  resourceKind: 'aliyun_sg' | 'ph24_vps_fw' | 'ph24_cloud_fw';
+  resourceKind: 'aliyun_sg' | 'ph24_vps_fw' | 'ph24_cloud_fw' | 'gcp_ngfw_policy';
   remoteId: string;
   name: string;
   region: string | null;
@@ -284,10 +285,12 @@ export interface SecurityGroupRule {
   remoteGroup: string | null;
   priority: number | null;
   description: string | null;
+  disabled?: boolean;
 }
 
 export interface SecurityGroupDetail extends Omit<SecurityGroupSummary, 'rulesCount'> {
   rules: SecurityGroupRule[];
+  pendingRuleIds?: string[];
 }
 
 export interface RuleOperationResult {

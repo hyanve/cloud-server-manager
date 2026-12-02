@@ -20,6 +20,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(BizException.class)
     public ResponseEntity<ApiResponse<Void>> handleBiz(BizException ex) {
         ErrorCode code = ex.getErrorCode();
+        log.warn("Business error [{}]: {}", code.getCode(), ex.getMessage());
         return ResponseEntity.status(code.getHttpStatus())
                 .body(ApiResponse.error(code.getCode(), ex.getMessage()));
     }
@@ -29,12 +30,15 @@ public class GlobalExceptionHandler {
         String msg = ex.getBindingResult().getFieldErrors().stream()
                 .map(FieldError::getDefaultMessage)
                 .collect(Collectors.joining("; "));
+        String finalMsg = msg.isBlank() ? "Validation failed" : msg;
+        log.warn("Validation failed: {}", finalMsg);
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error(ErrorCode.BAD_REQUEST.getCode(), msg.isBlank() ? "Validation failed" : msg));
+                .body(ApiResponse.error(ErrorCode.BAD_REQUEST.getCode(), finalMsg));
     }
 
     @ExceptionHandler({ConstraintViolationException.class, IllegalArgumentException.class})
     public ResponseEntity<ApiResponse<Void>> handleBadRequest(Exception ex) {
+        log.warn("Bad request: {}", ex.getMessage());
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                 .body(ApiResponse.error(ErrorCode.BAD_REQUEST.getCode(), ex.getMessage()));
     }

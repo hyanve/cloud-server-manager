@@ -10,6 +10,7 @@ RUN npm run build
 FROM maven:3.9-eclipse-temurin-17 AS backend-builder
 WORKDIR /app/backend
 COPY backend/pom.xml ./
+RUN mvn -B dependency:go-offline dependency:resolve-plugins
 COPY backend/src ./src
 COPY --from=frontend-builder /app/frontend/dist ./src/main/resources/static
 RUN mvn -B package -DskipTests
