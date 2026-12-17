@@ -260,7 +260,7 @@ export interface SecurityGroupSummary {
   accountId: string;
   accountName: string;
   providerType: ProviderType;
-  resourceKind: 'aliyun_sg' | 'ph24_vps_fw' | 'ph24_cloud_fw' | 'gcp_ngfw_policy';
+  resourceKind: 'aliyun_sg' | 'ph24_vps_fw' | 'ph24_cloud_fw' | 'gcp_ngfw_policy' | 'gcp_vpc_firewall';
   remoteId: string;
   name: string;
   region: string | null;

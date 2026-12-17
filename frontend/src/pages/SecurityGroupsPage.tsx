@@ -60,6 +60,7 @@ function kindLabel(kind: SecurityGroupSummary['resourceKind']): string {
   if (kind === 'aliyun_sg') return '阿里云安全组';
   if (kind === 'ph24_vps_fw') return 'ph24 VPS 防火墙';
   if (kind === 'gcp_ngfw_policy') return 'GCP Cloud NGFW';
+  if (kind === 'gcp_vpc_firewall') return 'GCP VPC 防火墙';
   return 'ph24 Cloud 防火墙';
 }
 
@@ -214,9 +215,11 @@ export const SecurityGroupsPage: React.FC = () => {
   };
 
   const isGcpNgfw = activeGroup?.resourceKind === 'gcp_ngfw_policy';
-  const priorityMin = isGcpNgfw ? 0 : 1;
-  const priorityMax = isGcpNgfw ? 2147483643 : 100;
-  const defaultPriority = isGcpNgfw ? 1000 : 1;
+  const isGcpVpcFw = activeGroup?.resourceKind === 'gcp_vpc_firewall';
+  const isGcpFirewall = isGcpNgfw || isGcpVpcFw;
+  const priorityMin = isGcpFirewall ? 0 : 1;
+  const priorityMax = isGcpNgfw ? 2147483643 : isGcpVpcFw ? 65535 : 100;
+  const defaultPriority = isGcpFirewall ? 1000 : 1;
 
   const openAddRuleModal = () => {
     addRuleForm.resetFields();
@@ -546,7 +549,7 @@ export const SecurityGroupsPage: React.FC = () => {
         </Tag>
       ),
     },
-    ...(isGcpNgfw
+    ...(isGcpFirewall
       ? [
           {
             title: '状态',
@@ -1016,7 +1019,7 @@ export const SecurityGroupsPage: React.FC = () => {
           <ProtocolRulesTable
             value={addProtocolRows}
             onChange={setAddProtocolRows}
-            allowMultiple={isGcpNgfw}
+            allowMultiple={isGcpFirewall}
           />
         </Form>
       </Modal>
@@ -1092,7 +1095,7 @@ export const SecurityGroupsPage: React.FC = () => {
           <ProtocolRulesTable
             value={editProtocolRows}
             onChange={setEditProtocolRows}
-            allowMultiple={isGcpNgfw}
+            allowMultiple={isGcpFirewall}
           />
         </Form>
       </Modal>

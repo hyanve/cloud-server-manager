@@ -27,6 +27,7 @@ import reactor.netty.http.client.HttpClient;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -35,6 +36,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -46,9 +48,11 @@ public class GcpComputeProvider implements CloudProviderSpi {
 
     public static final String KIND_GCE = "gcp_gce";
     public static final String KIND_NGFW_POLICY = "gcp_ngfw_policy";
+    public static final String KIND_VPC_FIREWALL = "gcp_vpc_firewall";
 
     private static final int NGFW_SYSTEM_RULE_MIN_PRIORITY = 2147483644;
     private static final int NGFW_MAX_USER_PRIORITY = 2147483643;
+    private static final int VPC_FIREWALL_MAX_PRIORITY = 65535;
     private static final int DEFAULT_NGFW_PRIORITY = 1000;
     private static final long OPERATION_POLL_INTERVAL_MS = 500L;
 
@@ -124,6 +128,16 @@ public class GcpComputeProvider implements CloudProviderSpi {
             if (globalNgfwProbe != null) {
                 return "Connected to Google Cloud project: " + projectId + " (Cloud NGFW Global API)";
             }
+            JsonNode vpcFwProbe = requestJson(
+                    ctx,
+                    "GET",
+                    "/projects/" + encodedProject + "/global/firewalls?maxResults=1",
+                    null,
+                    true
+            );
+            if (vpcFwProbe != null) {
+                return "Connected to Google Cloud project: " + projectId + " (VPC Firewall API)";
+            }
             throw new BizException(
                     ErrorCode.BAD_REQUEST,
                     initialEx.getMessage() + " — 请确认项目已启用 compute.googleapis.com，且服务账号已授予 Compute Instance Admin (v1) / Compute Security Admin 角色"
@@ -187,7 +201,7 @@ public class GcpComputeProvider implements CloudProviderSpi {
 
         // 2. Aggregate Cloud NGFW network firewall policies (global + regional)
         List<SyncedSecurityGroup> groups = new ArrayList<>();
-        Map<String, Set<String>> serverToPolicies = new LinkedHashMap<>();
+        Map<String, Set<String>> serverToGroups = new LinkedHashMap<>();
 
         List<PolicyEntry> policyEntries = fetchAllPolicyEntries(ctx, projectId, true);
         for (PolicyEntry entry : policyEntries) {
@@ -200,7 +214,7 @@ public class GcpComputeProvider implements CloudProviderSpi {
             String policyRemoteId = policyRegion + "/" + policyName;
             Set<String> boundServers = resolvePolicyBoundServers(policy, vpcToServers);
             for (String srvRemoteId : boundServers) {
-                serverToPolicies.computeIfAbsent(srvRemoteId, k -> new LinkedHashSet<>()).add(policyRemoteId);
+                serverToGroups.computeIfAbsent(srvRemoteId, k -> new LinkedHashSet<>()).add(policyRemoteId);
             }
             SyncedSecurityGroup sg = mapNgfwPolicy(policy, policyRegion, new ArrayList<>(boundServers));
             groups.add(sg);
@@ -208,9 +222,39 @@ public class GcpComputeProvider implements CloudProviderSpi {
                     projectId, policyRemoteId, sg.rules().size(), sg.boundServerIds().size());
         }
 
+        // 3. Sync classic VPC firewall rules (grouped by VPC network)
+        VpcFirewallListResult vpcFwResult = fetchVpcFirewalls(ctx, projectId, true);
+        int vpcGroupsCount = 0;
+        if (vpcFwResult.accessible()) {
+            Map<String, List<JsonNode>> firewallsByVpc = new LinkedHashMap<>();
+            for (String vpcName : vpcToServers.keySet()) {
+                firewallsByVpc.computeIfAbsent(vpcName, k -> new ArrayList<>());
+            }
+            for (JsonNode fw : vpcFwResult.firewalls()) {
+                String vpcName = lastPathSegment(textOrNull(fw, "network"));
+                if (vpcName == null) {
+                    continue;
+                }
+                firewallsByVpc.computeIfAbsent(vpcName, k -> new ArrayList<>()).add(fw);
+            }
+            for (Map.Entry<String, List<JsonNode>> vpcEntry : firewallsByVpc.entrySet()) {
+                String vpcName = vpcEntry.getKey();
+                String vpcRemoteId = "vpc/" + vpcName;
+                Set<String> boundServers = vpcToServers.getOrDefault(vpcName, Set.of());
+                for (String srvRemoteId : boundServers) {
+                    serverToGroups.computeIfAbsent(srvRemoteId, k -> new LinkedHashSet<>()).add(vpcRemoteId);
+                }
+                SyncedSecurityGroup sg = mapVpcFirewallGroup(vpcName, vpcEntry.getValue(), new ArrayList<>(boundServers));
+                groups.add(sg);
+                vpcGroupsCount++;
+                log.info("GCP VPC firewall synced: project={}, vpc={}, rules={}, boundServers={}",
+                        projectId, vpcName, sg.rules().size(), sg.boundServerIds().size());
+            }
+        }
+
         List<SyncedServer> finalServers = new ArrayList<>(rawServers.size());
         for (SyncedServer s : rawServers) {
-            List<String> policyIds = new ArrayList<>(serverToPolicies.getOrDefault(s.remoteId(), Set.of()));
+            List<String> groupIds = new ArrayList<>(serverToGroups.getOrDefault(s.remoteId(), Set.of()));
             finalServers.add(new SyncedServer(
                     s.resourceKind(),
                     s.remoteId(),
@@ -225,13 +269,13 @@ public class GcpComputeProvider implements CloudProviderSpi {
                     s.ipv4Public(),
                     s.ipv6Public(),
                     s.ipv4Private(),
-                    policyIds,
+                    groupIds,
                     s.ext()
             ));
         }
 
-        log.info("Completed GCP sync: project={}, servers={}, ngfwPolicies={}, elapsedMs={}",
-                projectId, finalServers.size(), groups.size(), System.currentTimeMillis() - startMs);
+        log.info("Completed GCP sync: project={}, servers={}, ngfwPolicies={}, vpcFirewalls={}, elapsedMs={}",
+                projectId, finalServers.size(), policyEntries.size(), vpcGroupsCount, System.currentTimeMillis() - startMs);
         return new SyncResult(finalServers, groups);
     }
 
@@ -263,13 +307,30 @@ public class GcpComputeProvider implements CloudProviderSpi {
         JsonNode inst = requestJson(ctx, "GET", path, null, false);
 
         List<String> vpcs = extractInstanceVpcNames(inst);
-        List<String> attachedPolicyIds = findPoliciesForVpcs(ctx, projectId, vpcs);
-        return mapInstance(ctx, projectId, inst, target.zone(), attachedPolicyIds);
+        List<String> attachedGroupIds = new ArrayList<>(findPoliciesForVpcs(ctx, projectId, vpcs));
+        if (!vpcs.isEmpty() && isVpcFirewallsAccessible(ctx, projectId)) {
+            for (String vpc : vpcs) {
+                attachedGroupIds.add("vpc/" + vpc);
+            }
+        }
+        return mapInstance(ctx, projectId, inst, target.zone(), attachedGroupIds);
     }
 
     @Override
     public SyncedSecurityGroup refreshSecurityGroup(ProviderContext ctx, String resourceKind, String remoteId, String region) {
         String projectId = requireProjectId(ctx);
+        if (isVpcFirewallGroup(resourceKind, remoteId)) {
+            String vpcName = parseVpcNetworkName(remoteId);
+            log.info("Refreshing GCP VPC firewall: project={}, vpc={}", projectId, vpcName);
+            VpcFirewallListResult result = fetchVpcFirewalls(ctx, projectId, false);
+            List<JsonNode> matched = new ArrayList<>();
+            for (JsonNode fw : result.firewalls()) {
+                if (vpcName.equals(lastPathSegment(textOrNull(fw, "network")))) {
+                    matched.add(fw);
+                }
+            }
+            return mapVpcFirewallGroup(vpcName, matched, List.of());
+        }
         PolicyRef ref = parsePolicyRef(remoteId, region);
         log.info("Refreshing GCP NGFW policy: project={}, scope={}, policy={}", projectId, ref.region(), ref.name());
         JsonNode detail = requestJson(ctx, "GET", policyBasePath(projectId, ref), null, false);
@@ -284,6 +345,9 @@ public class GcpComputeProvider implements CloudProviderSpi {
             String region,
             List<AddRuleCommand> commands
     ) {
+        if (isVpcFirewallGroup(resourceKind, remoteGroupId)) {
+            return addVpcFirewallRules(ctx, resourceKind, remoteGroupId, region, commands);
+        }
         String projectId = requireProjectId(ctx);
         PolicyRef ref = parsePolicyRef(remoteGroupId, region);
         String basePath = policyBasePath(projectId, ref);
@@ -320,6 +384,9 @@ public class GcpComputeProvider implements CloudProviderSpi {
             String ruleId,
             AddRuleCommand command
     ) {
+        if (isVpcFirewallGroup(resourceKind, remoteGroupId)) {
+            return updateVpcFirewallRule(ctx, resourceKind, remoteGroupId, region, ruleId, command);
+        }
         String projectId = requireProjectId(ctx);
         PolicyRef ref = parsePolicyRef(remoteGroupId, region);
         String basePath = policyBasePath(projectId, ref);
@@ -370,6 +437,9 @@ public class GcpComputeProvider implements CloudProviderSpi {
             String direction,
             String ruleId
     ) {
+        if (isVpcFirewallGroup(resourceKind, remoteGroupId)) {
+            return deleteVpcFirewallRule(ctx, resourceKind, remoteGroupId, region, ruleId);
+        }
         String projectId = requireProjectId(ctx);
         PolicyRef ref = parsePolicyRef(remoteGroupId, region);
         String basePath = policyBasePath(projectId, ref);
@@ -402,6 +472,9 @@ public class GcpComputeProvider implements CloudProviderSpi {
             String ruleId,
             boolean enabled
     ) {
+        if (isVpcFirewallGroup(resourceKind, remoteGroupId)) {
+            return toggleVpcFirewallRuleEnabled(ctx, resourceKind, remoteGroupId, region, ruleId, enabled);
+        }
         String projectId = requireProjectId(ctx);
         PolicyRef ref = parsePolicyRef(remoteGroupId, region);
         String basePath = policyBasePath(projectId, ref);
@@ -420,6 +493,495 @@ public class GcpComputeProvider implements CloudProviderSpi {
 
         SyncedSecurityGroup refreshed = refreshSecurityGroup(ctx, resourceKind, remoteGroupId, region);
         return new RuleOperationResult(refreshed, List.of());
+    }
+
+    private RuleOperationResult addVpcFirewallRules(
+            ProviderContext ctx,
+            String resourceKind,
+            String remoteGroupId,
+            String region,
+            List<AddRuleCommand> commands
+    ) {
+        String projectId = requireProjectId(ctx);
+        String vpcName = parseVpcNetworkName(remoteGroupId);
+        String networkUrl = "projects/" + projectId + "/global/networks/" + vpcName;
+        String basePath = "/projects/" + enc(projectId) + "/global/firewalls";
+        log.info("Adding {} GCP VPC firewall rule(s): project={}, vpc={}", commands.size(), projectId, vpcName);
+
+        for (AddRuleCommand cmd : commands) {
+            String ruleName = generateVpcFirewallRuleName(vpcName, cmd);
+            String direction = "outbound".equalsIgnoreCase(cmd.direction()) ? "EGRESS" : "INGRESS";
+            boolean isDeny = "deny".equals(toGcpNgfwAction(cmd.action()));
+            int priority = cmd.priority() != null ? clampVpcFirewallPriority(cmd.priority()) : DEFAULT_NGFW_PRIORITY;
+
+            ObjectNode body = buildVpcFirewallRuleBody(
+                    ruleName,
+                    networkUrl,
+                    direction,
+                    isDeny,
+                    priority,
+                    cmd.description() != null ? cmd.description().trim() : "",
+                    false,
+                    cmd.protocol(),
+                    cmd.portRange(),
+                    cmd.cidr(),
+                    null
+            );
+            JsonNode op = requestJson(ctx, "POST", basePath, body, false);
+            pollOperation(ctx, projectId, op);
+        }
+
+        SyncedSecurityGroup refreshed = refreshSecurityGroup(ctx, resourceKind, remoteGroupId, region);
+        return new RuleOperationResult(refreshed, List.of());
+    }
+
+    private RuleOperationResult updateVpcFirewallRule(
+            ProviderContext ctx,
+            String resourceKind,
+            String remoteGroupId,
+            String region,
+            String ruleId,
+            AddRuleCommand command
+    ) {
+        String projectId = requireProjectId(ctx);
+        String vpcName = parseVpcNetworkName(remoteGroupId);
+        String ruleName = requireVpcRuleName(ruleId);
+        String rulePath = "/projects/" + enc(projectId) + "/global/firewalls/" + enc(ruleName);
+        log.info("Updating GCP VPC firewall rule: project={}, vpc={}, rule={}", projectId, vpcName, ruleName);
+
+        JsonNode existing = requestJson(ctx, "GET", rulePath, null, true);
+        if (existing == null || existing.isEmpty()) {
+            throw new BizException(ErrorCode.NOT_FOUND, "未找到名称为 " + ruleName + " 的 VPC 防火墙规则，请先刷新");
+        }
+
+        String existingDirection = existing.path("direction").asText("INGRESS").toUpperCase(Locale.ROOT);
+        boolean existingIsDeny = existing.path("denied").isArray() && !existing.path("denied").isEmpty();
+        boolean desiredIsDeny = "deny".equals(toGcpNgfwAction(command.action()));
+        int priority = command.priority() != null
+                ? clampVpcFirewallPriority(command.priority())
+                : existing.path("priority").asInt(DEFAULT_NGFW_PRIORITY);
+        String description = command.description() != null ? command.description().trim() : "";
+
+        List<String> warnings = new ArrayList<>();
+        if (existingIsDeny != desiredIsDeny) {
+            // GCP VPC firewalls do not allow switching allowed <-> denied via PATCH; delete and recreate with same name
+            String networkUrl = textOrNull(existing, "network");
+            if (networkUrl == null) {
+                networkUrl = "projects/" + projectId + "/global/networks/" + vpcName;
+            }
+            boolean disabled = existing.path("disabled").asBoolean(false);
+            ObjectNode recreatedBody = buildVpcFirewallRuleBody(
+                    ruleName,
+                    networkUrl,
+                    existingDirection,
+                    desiredIsDeny,
+                    priority,
+                    description,
+                    disabled,
+                    command.protocol(),
+                    command.portRange(),
+                    command.cidr(),
+                    existing
+            );
+
+            log.info("Recreating GCP VPC firewall rule to switch action: project={}, rule={}, fromDeny={}, toDeny={}",
+                    projectId, ruleName, existingIsDeny, desiredIsDeny);
+            JsonNode delOp = requestJson(ctx, "DELETE", rulePath, null, false);
+            pollOperation(ctx, projectId, delOp);
+
+            JsonNode createOp = requestJson(
+                    ctx,
+                    "POST",
+                    "/projects/" + enc(projectId) + "/global/firewalls",
+                    recreatedBody,
+                    false
+            );
+            pollOperation(ctx, projectId, createOp);
+            warnings.add("GCP VPC 防火墙规则不支持直接切换允许/拒绝动作，已自动删除旧规则并重建同名规则 " + ruleName);
+        } else {
+            ProtocolSpec protoSpec = buildVpcFirewallProtocolSpec(command.protocol(), command.portRange());
+            ArrayNode rangeArr = objectMapper.createArrayNode();
+            parseCidrList(command.cidr(), protoSpec.hasIpv6Protocol()).forEach(rangeArr::add);
+
+            ObjectNode patchBody = objectMapper.createObjectNode();
+            patchBody.put("priority", priority);
+            patchBody.put("description", description);
+            patchBody.set(desiredIsDeny ? "denied" : "allowed", protoSpec.entries());
+            if ("EGRESS".equalsIgnoreCase(existingDirection)) {
+                patchBody.set("destinationRanges", rangeArr);
+            } else {
+                patchBody.set("sourceRanges", rangeArr);
+            }
+
+            JsonNode op = requestJson(ctx, "PATCH", rulePath, patchBody, false);
+            pollOperation(ctx, projectId, op);
+        }
+
+        SyncedSecurityGroup refreshed = refreshSecurityGroup(ctx, resourceKind, remoteGroupId, region);
+        return new RuleOperationResult(refreshed, warnings);
+    }
+
+    private RuleOperationResult deleteVpcFirewallRule(
+            ProviderContext ctx,
+            String resourceKind,
+            String remoteGroupId,
+            String region,
+            String ruleId
+    ) {
+        String projectId = requireProjectId(ctx);
+        String ruleName = requireVpcRuleName(ruleId);
+        String rulePath = "/projects/" + enc(projectId) + "/global/firewalls/" + enc(ruleName);
+        log.info("Deleting GCP VPC firewall rule: project={}, rule={}", projectId, ruleName);
+
+        JsonNode op = requestJson(ctx, "DELETE", rulePath, null, false);
+        pollOperation(ctx, projectId, op);
+
+        SyncedSecurityGroup refreshed = refreshSecurityGroup(ctx, resourceKind, remoteGroupId, region);
+        return new RuleOperationResult(refreshed, List.of());
+    }
+
+    private RuleOperationResult toggleVpcFirewallRuleEnabled(
+            ProviderContext ctx,
+            String resourceKind,
+            String remoteGroupId,
+            String region,
+            String ruleId,
+            boolean enabled
+    ) {
+        String projectId = requireProjectId(ctx);
+        String ruleName = requireVpcRuleName(ruleId);
+        String rulePath = "/projects/" + enc(projectId) + "/global/firewalls/" + enc(ruleName);
+        log.info("Toggling GCP VPC firewall rule: project={}, rule={}, enabled={}", projectId, ruleName, enabled);
+
+        ObjectNode patchBody = objectMapper.createObjectNode();
+        patchBody.put("disabled", !enabled);
+
+        JsonNode op = requestJson(ctx, "PATCH", rulePath, patchBody, false);
+        pollOperation(ctx, projectId, op);
+
+        SyncedSecurityGroup refreshed = refreshSecurityGroup(ctx, resourceKind, remoteGroupId, region);
+        return new RuleOperationResult(refreshed, List.of());
+    }
+
+    private VpcFirewallListResult fetchVpcFirewalls(
+            ProviderContext ctx,
+            String projectId,
+            boolean allowForbiddenOrNotFound
+    ) {
+        String basePath = "/projects/" + enc(projectId) + "/global/firewalls";
+        List<JsonNode> out = new ArrayList<>();
+        String pageToken = null;
+        boolean accessible = false;
+        int guard = 0;
+        while (guard++ < 50) {
+            String path = basePath;
+            if (pageToken != null && !pageToken.isBlank()) {
+                path += "?pageToken=" + enc(pageToken);
+            }
+            JsonNode page = requestJson(ctx, "GET", path, null, allowForbiddenOrNotFound);
+            if (page == null) {
+                break;
+            }
+            accessible = true;
+            JsonNode arr = page.path("items");
+            if (arr.isArray()) {
+                arr.forEach(out::add);
+            }
+            pageToken = textOrNull(page, "nextPageToken");
+            if (pageToken == null) {
+                break;
+            }
+        }
+        return new VpcFirewallListResult(accessible, out);
+    }
+
+    private boolean isVpcFirewallsAccessible(ProviderContext ctx, String projectId) {
+        JsonNode probe = requestJson(
+                ctx,
+                "GET",
+                "/projects/" + enc(projectId) + "/global/firewalls?maxResults=1",
+                null,
+                true
+        );
+        return probe != null;
+    }
+
+    private SyncedSecurityGroup mapVpcFirewallGroup(
+            String vpcName,
+            List<JsonNode> firewalls,
+            List<String> boundServers
+    ) {
+        List<NormalizedFirewallRule> rules = new ArrayList<>();
+        for (JsonNode fw : firewalls) {
+            String ruleName = textOrNull(fw, "name");
+            if (ruleName == null) {
+                continue;
+            }
+            rules.add(mapVpcFirewallRule(fw, ruleName));
+        }
+        rules.sort(Comparator
+                .comparingInt((NormalizedFirewallRule r) -> r.priority() != null ? r.priority() : DEFAULT_NGFW_PRIORITY)
+                .thenComparing(NormalizedFirewallRule::ruleId));
+
+        return new SyncedSecurityGroup(
+                KIND_VPC_FIREWALL,
+                "vpc/" + vpcName,
+                vpcName,
+                "global",
+                "GCP VPC 网络 " + vpcName + " 防火墙规则",
+                "drop",
+                "allow",
+                rules,
+                boundServers
+        );
+    }
+
+    private NormalizedFirewallRule mapVpcFirewallRule(JsonNode fw, String ruleName) {
+        String rawDir = fw.path("direction").asText("INGRESS");
+        String direction = "EGRESS".equalsIgnoreCase(rawDir) ? "outbound" : "inbound";
+        int priority = fw.path("priority").asInt(DEFAULT_NGFW_PRIORITY);
+        boolean disabled = fw.path("disabled").asBoolean(false);
+
+        JsonNode deniedArr = fw.path("denied");
+        JsonNode allowedArr = fw.path("allowed");
+        boolean isDeny = deniedArr.isArray() && !deniedArr.isEmpty();
+        String normalizedAction = isDeny ? "drop" : "allow";
+        JsonNode protoEntries = isDeny ? deniedArr : allowedArr;
+
+        String protocol = "all";
+        String portRange = "all";
+        if (protoEntries.isArray() && !protoEntries.isEmpty()) {
+            if (protoEntries.size() == 1) {
+                JsonNode cfg = protoEntries.get(0);
+                protocol = normalizeGcpProtocolForDisplay(extractVpcRuleProtocol(cfg));
+                portRange = formatPortsNode(cfg.path("ports"));
+            } else {
+                protocol = "multi";
+                List<String> parts = new ArrayList<>();
+                for (JsonNode cfg : protoEntries) {
+                    String p = normalizeGcpProtocolForDisplay(extractVpcRuleProtocol(cfg));
+                    String ports = formatPortsNode(cfg.path("ports"));
+                    parts.add("all".equals(ports) ? p : p + ":" + ports);
+                }
+                portRange = String.join("; ", parts);
+            }
+        }
+
+        List<String> ipRanges = new ArrayList<>();
+        JsonNode rangesNode = "outbound".equals(direction) ? fw.path("destinationRanges") : fw.path("sourceRanges");
+        if (rangesNode.isArray()) {
+            for (JsonNode ip : rangesNode) {
+                String val = ip.asText();
+                if (val != null && !val.isBlank()) {
+                    ipRanges.add(val.trim());
+                }
+            }
+        }
+        String cidr = ipRanges.isEmpty() ? null : String.join(", ", ipRanges);
+        String remoteGroup = cidr == null ? summarizeVpcNonIpTargets(fw, direction) : null;
+
+        boolean isIpv6 = (cidr != null && cidr.contains(":")) || "icmpv6".equals(protocol);
+        String ipVersion = isIpv6 ? "ipv6" : "ipv4";
+
+        String description = textOrNull(fw, "description");
+        if (description == null) {
+            description = ruleName;
+        }
+
+        return new NormalizedFirewallRule(
+                ruleName,
+                direction,
+                normalizedAction,
+                ipVersion,
+                protocol,
+                portRange,
+                cidr,
+                remoteGroup,
+                priority,
+                description,
+                disabled
+        );
+    }
+
+    private String summarizeVpcNonIpTargets(JsonNode fw, String direction) {
+        List<String> tags = new ArrayList<>();
+        if (!"outbound".equals(direction)) {
+            collectSummaryTokens(fw.path("sourceTags"), "srcTag", tags);
+            collectSummaryTokens(fw.path("sourceServiceAccounts"), "srcSA", tags);
+        }
+        collectSummaryTokens(fw.path("targetTags"), "targetTag", tags);
+        collectSummaryTokens(fw.path("targetServiceAccounts"), "targetSA", tags);
+        return tags.isEmpty() ? null : String.join(", ", tags);
+    }
+
+    private ObjectNode buildVpcFirewallRuleBody(
+            String ruleName,
+            String networkUrl,
+            String direction,
+            boolean isDeny,
+            int priority,
+            String description,
+            boolean disabled,
+            String rawProtocol,
+            String rawPortRange,
+            String rawCidr,
+            JsonNode preserveFrom
+    ) {
+        ProtocolSpec protoSpec = buildVpcFirewallProtocolSpec(rawProtocol, rawPortRange);
+        ArrayNode rangeArr = objectMapper.createArrayNode();
+        parseCidrList(rawCidr, protoSpec.hasIpv6Protocol()).forEach(rangeArr::add);
+
+        ObjectNode body = objectMapper.createObjectNode();
+        body.put("name", ruleName);
+        body.put("network", networkUrl);
+        body.put("direction", direction);
+        body.put("priority", priority);
+        body.put("disabled", disabled);
+        if (description != null && !description.isBlank()) {
+            body.put("description", description);
+        }
+        body.set(isDeny ? "denied" : "allowed", protoSpec.entries());
+        if ("EGRESS".equalsIgnoreCase(direction)) {
+            body.set("destinationRanges", rangeArr);
+        } else {
+            body.set("sourceRanges", rangeArr);
+        }
+
+        if (preserveFrom != null) {
+            copyNodeIfNonEmpty(preserveFrom, body, "targetTags");
+            copyNodeIfNonEmpty(preserveFrom, body, "targetServiceAccounts");
+            copyNodeIfNonEmpty(preserveFrom, body, "logConfig");
+            if (!"EGRESS".equalsIgnoreCase(direction)) {
+                copyNodeIfNonEmpty(preserveFrom, body, "sourceTags");
+                copyNodeIfNonEmpty(preserveFrom, body, "sourceServiceAccounts");
+            }
+        }
+        return body;
+    }
+
+    private ProtocolSpec buildVpcFirewallProtocolSpec(String rawProtocol, String rawPortRange) {
+        ArrayNode arr = objectMapper.createArrayNode();
+        boolean hasIpv6Protocol = false;
+
+        if ("multi".equalsIgnoreCase(rawProtocol != null ? rawProtocol.trim() : "")) {
+            String spec = rawPortRange != null ? rawPortRange : "";
+            for (String segment : spec.split(";")) {
+                String trimmed = segment.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                int colon = trimmed.indexOf(':');
+                String segProto = colon > 0 ? trimmed.substring(0, colon).trim() : trimmed;
+                String segPorts = colon > 0 ? trimmed.substring(colon + 1).trim() : "all";
+                String gcpProto = toGcpLayer4Protocol(segProto);
+                if ("58".equals(gcpProto)) {
+                    hasIpv6Protocol = true;
+                }
+                arr.add(buildVpcProtocolEntry(gcpProto, segPorts));
+            }
+            if (arr.isEmpty()) {
+                throw new BizException(ErrorCode.BAD_REQUEST, "多协议规则格式无效，示例: tcp:80,443; udp:53; icmp");
+            }
+        } else {
+            String gcpProto = toGcpLayer4Protocol(rawProtocol);
+            if ("58".equals(gcpProto)) {
+                hasIpv6Protocol = true;
+            }
+            arr.add(buildVpcProtocolEntry(gcpProto, rawPortRange));
+        }
+        return new ProtocolSpec(arr, hasIpv6Protocol);
+    }
+
+    private ObjectNode buildVpcProtocolEntry(String gcpProto, String rawPortRange) {
+        ObjectNode entry = objectMapper.createObjectNode();
+        entry.put("IPProtocol", gcpProto);
+        if ("tcp".equals(gcpProto) || "udp".equals(gcpProto)) {
+            List<String> ports = parsePortList(rawPortRange);
+            if (!ports.isEmpty()) {
+                ArrayNode portsArr = objectMapper.createArrayNode();
+                ports.forEach(portsArr::add);
+                entry.set("ports", portsArr);
+            }
+        }
+        return entry;
+    }
+
+    private static String extractVpcRuleProtocol(JsonNode cfg) {
+        String p = textOrNull(cfg, "IPProtocol");
+        if (p == null) {
+            p = textOrNull(cfg, "ipProtocol");
+        }
+        return p != null ? p : "all";
+    }
+
+    private static void copyNodeIfNonEmpty(JsonNode source, ObjectNode target, String field) {
+        JsonNode node = source.path(field);
+        if (node.isArray() && !node.isEmpty()) {
+            target.set(field, node.deepCopy());
+        } else if (node.isObject() && !node.isEmpty()) {
+            target.set(field, node.deepCopy());
+        }
+    }
+
+    private static boolean isVpcFirewallGroup(String resourceKind, String remoteId) {
+        if (KIND_VPC_FIREWALL.equalsIgnoreCase(resourceKind)) {
+            return true;
+        }
+        return (resourceKind == null || resourceKind.isBlank())
+                && remoteId != null
+                && remoteId.startsWith("vpc/");
+    }
+
+    private static String parseVpcNetworkName(String remoteId) {
+        if (remoteId == null || remoteId.isBlank()) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "GCP VPC network id is required");
+        }
+        String trimmed = remoteId.trim();
+        String name = trimmed.startsWith("vpc/") ? trimmed.substring("vpc/".length()).trim() : trimmed;
+        if (name.isEmpty()) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "Invalid GCP VPC firewall group id: " + remoteId);
+        }
+        return name;
+    }
+
+    private static String requireVpcRuleName(String ruleId) {
+        if (ruleId == null || ruleId.isBlank()) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "GCP VPC firewall rule name is required");
+        }
+        return ruleId.trim();
+    }
+
+    private static int clampVpcFirewallPriority(int raw) {
+        return Math.max(0, Math.min(VPC_FIREWALL_MAX_PRIORITY, raw));
+    }
+
+    private static String generateVpcFirewallRuleName(String vpcName, AddRuleCommand cmd) {
+        String dir = "outbound".equalsIgnoreCase(cmd.direction()) ? "out" : "in";
+        String act = (cmd.action() != null && ("drop".equalsIgnoreCase(cmd.action().trim()) || "deny".equalsIgnoreCase(cmd.action().trim())))
+                ? "deny"
+                : "allow";
+        String slug = sanitizeRuleNameToken(vpcName);
+        if (slug.length() > 16) {
+            slug = slug.substring(0, 16).replaceAll("-+$", "");
+        }
+        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        String candidate = slug.isEmpty()
+                ? "csm-" + dir + "-" + act + "-" + suffix
+                : "csm-" + slug + "-" + dir + "-" + act + "-" + suffix;
+        if (candidate.length() > 63) {
+            candidate = candidate.substring(0, 63).replaceAll("-+$", "");
+        }
+        return candidate;
+    }
+
+    private static String sanitizeRuleNameToken(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        return raw.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9-]+", "-")
+                .replaceAll("-{2,}", "-")
+                .replaceAll("^-+|-+$", "");
     }
 
     private List<PolicyEntry> fetchAllPolicyEntries(
@@ -1348,5 +1910,11 @@ public class GcpComputeProvider implements CloudProviderSpi {
     }
 
     private record PolicyEntry(String region, JsonNode policyNode) {
+    }
+
+    private record VpcFirewallListResult(boolean accessible, List<JsonNode> firewalls) {
+    }
+
+    private record ProtocolSpec(ArrayNode entries, boolean hasIpv6Protocol) {
     }
 }

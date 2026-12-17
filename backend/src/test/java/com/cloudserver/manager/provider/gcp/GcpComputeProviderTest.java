@@ -46,11 +46,15 @@ class GcpComputeProviderTest {
     private String privateKeyPem;
     private final AtomicBoolean projectGetForbidden = new AtomicBoolean(false);
     private final AtomicBoolean aggregatedPoliciesForbidden = new AtomicBoolean(false);
+    private final AtomicBoolean vpcFirewallsEnabled = new AtomicBoolean(false);
     private final AtomicBoolean forceOne401 = new AtomicBoolean(false);
     private final AtomicReference<String> lastPowerEndpoint = new AtomicReference<>();
     private final AtomicInteger operationPollCount = new AtomicInteger(0);
+    private final AtomicInteger vpcDeleteCount = new AtomicInteger(0);
+    private final AtomicInteger vpcCreateCount = new AtomicInteger(0);
     private ObjectNode globalPolicyState;
     private ObjectNode regionalPolicyState;
+    private ArrayNode vpcFirewallsState;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -121,6 +125,38 @@ class GcpComputeProviderTest {
                     }
                   ]
                 }
+                """);
+
+        vpcFirewallsState = (ArrayNode) objectMapper.readTree("""
+                [
+                  {
+                    "id": "5001",
+                    "name": "default-allow-ssh",
+                    "network": "https://www.googleapis.com/compute/v1/projects/demo-proj/global/networks/default",
+                    "direction": "INGRESS",
+                    "priority": 1000,
+                    "description": "Allow SSH from anywhere",
+                    "disabled": false,
+                    "sourceRanges": ["0.0.0.0/0"],
+                    "targetTags": ["ssh-server"],
+                    "allowed": [
+                      {"IPProtocol": "tcp", "ports": ["22"]}
+                    ]
+                  },
+                  {
+                    "id": "5002",
+                    "name": "default-deny-egress-smtp",
+                    "network": "https://www.googleapis.com/compute/v1/projects/demo-proj/global/networks/default",
+                    "direction": "EGRESS",
+                    "priority": 500,
+                    "disabled": false,
+                    "destinationRanges": ["198.51.100.0/24"],
+                    "denied": [
+                      {"IPProtocol": "tcp", "ports": ["25"]},
+                      {"IPProtocol": "udp", "ports": ["53"]}
+                    ]
+                  }
+                ]
                 """);
 
         mockServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -313,6 +349,50 @@ class GcpComputeProviderTest {
                     }
                 }
                 sendJson(exchange, 200, "{\"name\":\"op-reg-del\",\"status\":\"DONE\"}");
+            } else if (path.equals("/compute/v1/projects/demo-proj/global/firewalls")
+                    && "GET".equalsIgnoreCase(method)) {
+                if (!vpcFirewallsEnabled.get()) {
+                    sendJson(exchange, 404, "{\"error\":{\"code\":404,\"message\":\"Not found: " + path + "\"}}");
+                    return;
+                }
+                ObjectNode resp = objectMapper.createObjectNode();
+                resp.set("items", vpcFirewallsState);
+                sendJson(exchange, 200, objectMapper.writeValueAsString(resp));
+            } else if (path.equals("/compute/v1/projects/demo-proj/global/firewalls")
+                    && "POST".equalsIgnoreCase(method)) {
+                ObjectNode newFw = (ObjectNode) objectMapper.readTree(exchange.getRequestBody().readAllBytes());
+                vpcFirewallsState.add(newFw);
+                vpcCreateCount.incrementAndGet();
+                sendJson(exchange, 200, "{\"name\":\"op-vpc-fw-create\",\"status\":\"DONE\"}");
+            } else if (path.startsWith("/compute/v1/projects/demo-proj/global/firewalls/")) {
+                String fwName = path.substring("/compute/v1/projects/demo-proj/global/firewalls/".length());
+                if ("GET".equalsIgnoreCase(method)) {
+                    JsonNode found = findVpcFirewallByName(fwName);
+                    if (found == null) {
+                        sendJson(exchange, 404, "{\"error\":{\"code\":404,\"message\":\"Not found: " + fwName + "\"}}");
+                    } else {
+                        sendJson(exchange, 200, objectMapper.writeValueAsString(found));
+                    }
+                } else if ("PATCH".equalsIgnoreCase(method)) {
+                    JsonNode patch = objectMapper.readTree(exchange.getRequestBody().readAllBytes());
+                    JsonNode found = findVpcFirewallByName(fwName);
+                    if (found instanceof ObjectNode obj) {
+                        patch.fields().forEachRemaining(e -> obj.set(e.getKey(), e.getValue()));
+                        sendJson(exchange, 200, "{\"name\":\"op-vpc-fw-patch\",\"status\":\"DONE\"}");
+                    } else {
+                        sendJson(exchange, 404, "{\"error\":{\"code\":404,\"message\":\"Not found: " + fwName + "\"}}");
+                    }
+                } else if ("DELETE".equalsIgnoreCase(method)) {
+                    boolean removed = removeVpcFirewallByName(fwName);
+                    if (removed) {
+                        vpcDeleteCount.incrementAndGet();
+                        sendJson(exchange, 200, "{\"name\":\"op-vpc-fw-delete\",\"status\":\"DONE\"}");
+                    } else {
+                        sendJson(exchange, 404, "{\"error\":{\"code\":404,\"message\":\"Not found: " + fwName + "\"}}");
+                    }
+                } else {
+                    sendJson(exchange, 405, "{\"error\":{\"code\":405,\"message\":\"Method not allowed\"}}");
+                }
             } else {
                 sendJson(exchange, 404, "{\"error\":{\"code\":404,\"message\":\"Not found: " + path + "\"}}");
             }
@@ -491,6 +571,150 @@ class GcpComputeProviderTest {
         // System rule cannot be deleted
         assertThrows(BizException.class, () -> provider.deleteRule(
                 ctx, "gcp_ngfw_policy", "global/edge-ngfw-global", "global", "inbound", "2147483647"));
+    }
+
+    @Test
+    void shouldSyncAndMutateVpcFirewallsAlongsideNgfwPolicies() {
+        vpcFirewallsEnabled.set(true);
+        ProviderContext ctx = new ProviderContext(
+                "acc_gcp",
+                ProviderType.GCP,
+                null,
+                Map.of(
+                        "clientEmail", "csm@demo-proj.iam.gserviceaccount.com",
+                        "privateKey", privateKeyPem,
+                        "privateKeyId", "kid_1",
+                        "jsonProjectId", "demo-proj"
+                ),
+                Map.of("projectId", "demo-proj")
+        );
+
+        // 1. Sync returns both NGFW policies (2) and VPC firewall group (1)
+        CloudProviderSpi.SyncResult sync = provider.syncAll(ctx);
+        assertEquals(3, sync.securityGroups().size());
+        var vpcGroup = sync.securityGroups().stream()
+                .filter(g -> GcpComputeProvider.KIND_VPC_FIREWALL.equals(g.resourceKind()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("vpc/default", vpcGroup.remoteId());
+        assertEquals("default", vpcGroup.name());
+        assertEquals("global", vpcGroup.region());
+        assertEquals("drop", vpcGroup.defaultInboundPolicy());
+        assertEquals("allow", vpcGroup.defaultOutboundPolicy());
+        assertEquals(2, vpcGroup.boundServerIds().size());
+        assertEquals(2, vpcGroup.rules().size());
+        // Sorted by priority asc: 500 first, 1000 second
+        assertEquals("default-deny-egress-smtp", vpcGroup.rules().get(0).ruleId());
+        assertEquals("drop", vpcGroup.rules().get(0).action());
+        assertEquals("outbound", vpcGroup.rules().get(0).direction());
+        assertEquals("multi", vpcGroup.rules().get(0).protocol());
+        assertEquals("default-allow-ssh", vpcGroup.rules().get(1).ruleId());
+        assertEquals("allow", vpcGroup.rules().get(1).action());
+        assertEquals("22", vpcGroup.rules().get(1).portRange());
+
+        // Server should link both NGFW policies and vpc/default
+        var web1 = sync.servers().get(0);
+        assertTrue(web1.securityGroupIds().contains("vpc/default"));
+        var refreshedSrv = provider.refreshServer(ctx, "gcp_gce", "us-central1-a/gce-web-1", "us-central1-a");
+        assertTrue(refreshedSrv.securityGroupIds().contains("vpc/default"));
+
+        // 2. Add rule to VPC firewall
+        RuleOperationResult addRes = provider.addRules(
+                ctx,
+                GcpComputeProvider.KIND_VPC_FIREWALL,
+                "vpc/default",
+                "global",
+                List.of(new AddRuleCommand("inbound", "allow", "tcp", "443", "1.2.3.4/32", 900, "Allow HTTPS"))
+        );
+        assertEquals(3, addRes.refreshedGroup().rules().size());
+        var addedRule = addRes.refreshedGroup().rules().stream()
+                .filter(r -> "Allow HTTPS".equals(r.description()))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(addedRule.ruleId().startsWith("csm-"));
+        assertEquals(900, addedRule.priority());
+
+        // 3. Patch existing rule (same action: allow -> allow, updates priority & ports)
+        int deletesBeforePatch = vpcDeleteCount.get();
+        RuleOperationResult patchRes = provider.updateRule(
+                ctx,
+                GcpComputeProvider.KIND_VPC_FIREWALL,
+                "vpc/default",
+                "global",
+                "default-allow-ssh",
+                new AddRuleCommand("inbound", "allow", "tcp", "2222", "10.0.0.0/8", 800, "SSH Restricted")
+        );
+        assertEquals(deletesBeforePatch, vpcDeleteCount.get());
+        assertTrue(patchRes.warnings().isEmpty());
+        var patchedSsh = patchRes.refreshedGroup().rules().stream()
+                .filter(r -> "default-allow-ssh".equals(r.ruleId()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("2222", patchedSsh.portRange());
+        assertEquals("10.0.0.0/8", patchedSsh.cidr());
+        assertEquals(800, patchedSsh.priority());
+
+        // 4. Update rule switching action (allow -> drop): triggers delete-old & create-new preserving targetTags
+        int deletesBeforeSwitch = vpcDeleteCount.get();
+        int createsBeforeSwitch = vpcCreateCount.get();
+        RuleOperationResult switchRes = provider.updateRule(
+                ctx,
+                GcpComputeProvider.KIND_VPC_FIREWALL,
+                "vpc/default",
+                "global",
+                "default-allow-ssh",
+                new AddRuleCommand("inbound", "drop", "tcp", "2222", "10.0.0.0/8", 800, "Deny SSH")
+        );
+        assertEquals(deletesBeforeSwitch + 1, vpcDeleteCount.get());
+        assertEquals(createsBeforeSwitch + 1, vpcCreateCount.get());
+        assertFalse(switchRes.warnings().isEmpty());
+        var switchedSsh = switchRes.refreshedGroup().rules().stream()
+                .filter(r -> "default-allow-ssh".equals(r.ruleId()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("drop", switchedSsh.action());
+        assertEquals("Deny SSH", switchedSsh.description());
+        // Verify preserved targetTags on recreated rule
+        JsonNode rawRecreated = findVpcFirewallByName("default-allow-ssh");
+        assertNotNull(rawRecreated);
+        assertEquals("ssh-server", rawRecreated.path("targetTags").get(0).asText());
+
+        // 5. Toggle enabled / disabled
+        RuleOperationResult disabledRes = provider.toggleRuleEnabled(
+                ctx, GcpComputeProvider.KIND_VPC_FIREWALL, "vpc/default", "global", "default-allow-ssh", false);
+        assertTrue(disabledRes.refreshedGroup().rules().stream()
+                .filter(r -> "default-allow-ssh".equals(r.ruleId()))
+                .findFirst().orElseThrow().disabled());
+
+        RuleOperationResult enabledRes = provider.toggleRuleEnabled(
+                ctx, GcpComputeProvider.KIND_VPC_FIREWALL, "vpc/default", "global", "default-allow-ssh", true);
+        assertFalse(enabledRes.refreshedGroup().rules().stream()
+                .filter(r -> "default-allow-ssh".equals(r.ruleId()))
+                .findFirst().orElseThrow().disabled());
+
+        // 6. Delete rule
+        RuleOperationResult delRes = provider.deleteRule(
+                ctx, GcpComputeProvider.KIND_VPC_FIREWALL, "vpc/default", "global", "inbound", addedRule.ruleId());
+        assertEquals(2, delRes.refreshedGroup().rules().size());
+    }
+
+    private JsonNode findVpcFirewallByName(String name) {
+        for (JsonNode fw : vpcFirewallsState) {
+            if (name.equals(fw.path("name").asText())) {
+                return fw;
+            }
+        }
+        return null;
+    }
+
+    private boolean removeVpcFirewallByName(String name) {
+        for (int i = 0; i < vpcFirewallsState.size(); i++) {
+            if (name.equals(vpcFirewallsState.get(i).path("name").asText())) {
+                vpcFirewallsState.remove(i);
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int extractPriorityQuery(String query) {
