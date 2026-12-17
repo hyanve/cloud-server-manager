@@ -10,7 +10,6 @@ import { startAuthentication } from '@simplewebauthn/browser';
 import {
   App as AntdApp,
   Button,
-  Card,
   Form,
   Input,
   Space,
@@ -19,6 +18,7 @@ import {
 } from 'antd';
 import { api } from '../api/endpoints';
 import { ApiError, setAccessToken } from '../api/http';
+import { AuthShell } from '../components/AuthShell';
 import { useSystem } from '../context/SystemContext';
 import type { LoginStep1Response } from '../types/api';
 import { getBrowserDeviceName } from '../utils/format';
@@ -28,12 +28,22 @@ export const LoginPage: React.FC = () => {
   const { message } = AntdApp.useApp();
 
   const [step1Data, setStep1Data] = useState<LoginStep1Response | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [totpError, setTotpError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const resetToStep1 = () => {
+    setStep1Data(null);
+    setTotpCode('');
+    setTotpError(null);
+  };
 
   const handleStep1 = async (values: { username: string; password: string }) => {
     setLoading(true);
     try {
       const res = await api.auth.loginStep1(values.username, values.password);
+      setTotpCode('');
+      setTotpError(null);
       setStep1Data(res);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : '用户名或密码错误');
@@ -57,7 +67,7 @@ export const LoginPage: React.FC = () => {
       await refreshStatus();
     } catch (err) {
       if (err instanceof ApiError && err.code === 'PRE_AUTH_EXPIRED') {
-        setStep1Data(null);
+        resetToStep1();
       }
       message.error(err instanceof Error ? err.message : 'Passkey 验证失败或已取消');
     } finally {
@@ -80,12 +90,22 @@ export const LoginPage: React.FC = () => {
       await refreshStatus();
     } catch (err) {
       if (err instanceof ApiError && err.code === 'PRE_AUTH_EXPIRED') {
-        setStep1Data(null);
+        resetToStep1();
       }
       message.error(err instanceof ApiError ? err.message : '二次验证失败');
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleTotpSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!/^\d{6}$/.test(totpCode)) {
+      setTotpError('请输入完整的 6 位数字验证码');
+      return;
+    }
+    setTotpError(null);
+    void handleTotpOrRecovery({ code: totpCode });
   };
 
   const tabItems = [];
@@ -94,18 +114,26 @@ export const LoginPage: React.FC = () => {
       key: 'passkey',
       label: (
         <span>
-          <KeyOutlined /> Passkey 验证
+          <KeyOutlined /> Passkey
         </span>
       ),
       children: (
-        <Space orientation="vertical" size="middle" style={{ width: '100%', paddingTop: 8 }}>
-          <Typography.Text type="secondary">
-            检测到 {step1Data.passkeyCount} 把已绑定 Passkey
-          </Typography.Text>
-          <Button type="primary" size="large" icon={<KeyOutlined />} loading={loading} onClick={handlePasskeyAuth} block>
+        <div className="auth-passkey-box">
+          <div className="auth-passkey-icon" aria-hidden="true">
+            <KeyOutlined />
+          </div>
+          <p className="auth-passkey-desc">检测到 {step1Data.passkeyCount} 把已绑定 Passkey</p>
+          <Button
+            type="primary"
+            size="large"
+            icon={<KeyOutlined />}
+            loading={loading}
+            onClick={handlePasskeyAuth}
+            block
+          >
             使用 Passkey 登录
           </Button>
-        </Space>
+        </div>
       ),
     });
   }
@@ -119,18 +147,48 @@ export const LoginPage: React.FC = () => {
         </span>
       ),
       children: (
-        <Form layout="vertical" onFinish={(v) => void handleTotpOrRecovery({ code: v.code })} style={{ paddingTop: 8 }}>
-          <Form.Item
-            name="code"
-            label="6 位动态验证码"
-            rules={[{ required: true, pattern: /^\d{6}$/, message: '请输入 6 位数字验证码' }]}
-          >
-            <Input size="large" maxLength={6} placeholder="000000" autoFocus />
-          </Form.Item>
-          <Button type="primary" htmlType="submit" size="large" loading={loading} block>
-            登录
-          </Button>
-        </Form>
+        <form onSubmit={handleTotpSubmit} style={{ paddingTop: 6 }}>
+          <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+            <div style={{ textAlign: 'center' }}>
+              <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                6 位动态验证码
+              </Typography.Text>
+            </div>
+            <div className="auth-otp-wrap">
+              <Input.OTP
+                length={6}
+                size="large"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoFocus
+                formatter={(v) => v.replace(/\D/g, '')}
+                value={totpCode}
+                onInput={(cells) => {
+                  setTotpCode(cells.join(''));
+                  if (totpError) setTotpError(null);
+                }}
+                status={totpError ? 'error' : undefined}
+              />
+            </div>
+            {totpError && (
+              <div style={{ textAlign: 'center' }}>
+                <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                  {totpError}
+                </Typography.Text>
+              </div>
+            )}
+            <Button
+              type="primary"
+              htmlType="submit"
+              size="large"
+              loading={loading}
+              disabled={totpCode.length !== 6}
+              block
+            >
+              登录
+            </Button>
+          </Space>
+        </form>
       ),
     });
   }
@@ -144,12 +202,8 @@ export const LoginPage: React.FC = () => {
         onFinish={(v) => void handleTotpOrRecovery({ recoveryCode: v.recoveryCode })}
         style={{ paddingTop: 8 }}
       >
-        <Form.Item
-          name="recoveryCode"
-          label="一次性恢复码"
-          rules={[{ required: true, message: '请输入应急恢复码' }]}
-        >
-          <Input size="large" placeholder="XXXX-XXXX-XXXX" />
+        <Form.Item name="recoveryCode" rules={[{ required: true, message: '请输入应急恢复码' }]}>
+          <Input size="large" className="auth-mono-input" placeholder="应急恢复码 (XXXX-XXXX-XXXX)" />
         </Form.Item>
         <Button type="primary" htmlType="submit" size="large" loading={loading} block>
           登录
@@ -159,41 +213,44 @@ export const LoginPage: React.FC = () => {
   });
 
   return (
-    <div className="auth-page-shell" style={{ width: '100%' }}>
-      <Card style={{ width: '100%', maxWidth: 440 }} title="Cloud Server Manager · 登录">
+    <AuthShell maxWidth={400}>
+      {!step1Data ? (
+        <Form layout="vertical" onFinish={handleStep1}>
+          <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
+            <Input
+              prefix={<UserOutlined />}
+              size="large"
+              placeholder="用户名"
+              autoComplete="username"
+              autoFocus
+            />
+          </Form.Item>
+          <Form.Item
+            name="password"
+            rules={[{ required: true, message: '请输入密码' }]}
+            style={{ marginBottom: 22 }}
+          >
+            <Input.Password
+              prefix={<LockOutlined />}
+              size="large"
+              placeholder="密码"
+              autoComplete="current-password"
+            />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" size="large" loading={loading} block>
+            登录
+          </Button>
+        </Form>
+      ) : (
         <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
-          {!step1Data ? (
-            <Form layout="vertical" onFinish={handleStep1}>
-              <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
-                <Input prefix={<UserOutlined />} size="large" placeholder="用户名" autoComplete="username" />
-              </Form.Item>
-              <Form.Item name="password" rules={[{ required: true, message: '请输入密码' }]}>
-                <Input.Password
-                  prefix={<LockOutlined />}
-                  size="large"
-                  placeholder="密码"
-                  autoComplete="current-password"
-                />
-              </Form.Item>
-              <Button type="primary" htmlType="submit" size="large" loading={loading} block>
-                登录
-              </Button>
-            </Form>
-          ) : (
-            <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
-              <Tabs defaultActiveKey={tabItems[0]?.key} items={tabItems} />
-              <Button
-                type="link"
-                icon={<ArrowLeftOutlined />}
-                onClick={() => setStep1Data(null)}
-                style={{ paddingInline: 0 }}
-              >
-                返回重新输入账号密码
-              </Button>
-            </Space>
-          )}
+          <Tabs centered defaultActiveKey={tabItems[0]?.key} items={tabItems} />
+          <div style={{ textAlign: 'center' }}>
+            <Button type="link" icon={<ArrowLeftOutlined />} onClick={resetToStep1}>
+              返回重新输入账号密码
+            </Button>
+          </div>
         </Space>
-      </Card>
-    </div>
+      )}
+    </AuthShell>
   );
 };

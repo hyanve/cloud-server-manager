@@ -10,7 +10,7 @@ import {
   ReloadOutlined,
   SafetyOutlined,
 } from '@ant-design/icons';
-import { startRegistration } from '@simplewebauthn/browser';
+import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import {
   Alert,
   App as AntdApp,
@@ -43,6 +43,9 @@ export const SecurityPage: React.FC = () => {
   const [passkeys, setPasskeys] = useState<PasskeyItem[]>([]);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<string>('passkeys');
+  const [selectedSessionIds, setSelectedSessionIds] = useState<React.Key[]>([]);
+  const [revokingBatch, setRevokingBatch] = useState(false);
 
   const [addPasskeyOpen, setAddPasskeyOpen] = useState(false);
   const [newPasskeyLabel, setNewPasskeyLabel] = useState(() => getBrowserDeviceName());
@@ -63,6 +66,11 @@ export const SecurityPage: React.FC = () => {
   const [regenForm] = Form.useForm();
 
   const [passwordForm] = Form.useForm();
+  const [password2faForm] = Form.useForm();
+  const [pendingPasswordChange, setPendingPasswordChange] = useState<{
+    currentPassword: string;
+    newPassword: string;
+  } | null>(null);
   const [changingPassword, setChangingPassword] = useState(false);
 
   const loadAll = useCallback(async () => {
@@ -76,6 +84,8 @@ export const SecurityPage: React.FC = () => {
       setOverview(ov);
       setPasskeys(pks);
       setSessions(sess);
+      const revocableIds = new Set(sess.filter((s) => !s.current).map((s) => s.id));
+      setSelectedSessionIds((prev) => prev.filter((id) => revocableIds.has(String(id))));
     } finally {
       setLoading(false);
     }
@@ -171,15 +181,57 @@ export const SecurityPage: React.FC = () => {
     }
   };
 
-  const handleChangePassword = async (values: { currentPassword: string; newPassword: string }) => {
+  const handleChangePassword = (values: { currentPassword: string; newPassword: string }) => {
+    password2faForm.resetFields();
+    setPendingPasswordChange({
+      currentPassword: values.currentPassword,
+      newPassword: values.newPassword,
+    });
+  };
+
+  const handleConfirmPasswordWithTotp = async (values: { totpCode: string }) => {
+    if (!pendingPasswordChange) return;
     setChangingPassword(true);
     try {
-      await api.security.changePassword(values.currentPassword, values.newPassword);
+      await api.security.changePassword({
+        ...pendingPasswordChange,
+        totpCode: values.totpCode,
+      });
       message.success('主密码已修改，其他设备会话已自动注销');
+      setPendingPasswordChange(null);
       passwordForm.resetFields();
+      password2faForm.resetFields();
       await loadAll();
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'INVALID_CREDENTIALS') {
+        setPendingPasswordChange(null);
+      }
       message.error(err instanceof ApiError ? err.message : '修改主密码失败');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const handleConfirmPasswordWithPasskey = async () => {
+    if (!pendingPasswordChange) return;
+    setChangingPassword(true);
+    try {
+      const options = await api.security.getPasswordPasskeyOptions();
+      const assertion = await startAuthentication({ optionsJSON: options });
+      await api.security.changePassword({
+        ...pendingPasswordChange,
+        passkeyCredentialJson: JSON.stringify(assertion),
+      });
+      message.success('主密码已修改，其他设备会话已自动注销');
+      setPendingPasswordChange(null);
+      passwordForm.resetFields();
+      password2faForm.resetFields();
+      await loadAll();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'INVALID_CREDENTIALS') {
+        setPendingPasswordChange(null);
+      }
+      message.error(err instanceof Error ? err.message : 'Passkey 验证或修改主密码失败');
     } finally {
       setChangingPassword(false);
     }
@@ -194,6 +246,95 @@ export const SecurityPage: React.FC = () => {
       message.error(err instanceof ApiError ? err.message : '操作失败');
     }
   };
+
+  const handleBatchRevokeSessions = async () => {
+    if (selectedSessionIds.length === 0) return;
+    setRevokingBatch(true);
+    try {
+      const res = await api.security.batchRevokeSessions(selectedSessionIds.map(String));
+      setSelectedSessionIds([]);
+      message.success(`已下线 ${res.revokedCount} 个设备会话`);
+      await loadAll();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '批量下线失败');
+    } finally {
+      setRevokingBatch(false);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    setRevokingBatch(true);
+    try {
+      const res = await api.security.revokeOtherSessions();
+      setSelectedSessionIds([]);
+      message.success(`已下线其余 ${res.revokedCount} 个设备会话`);
+      await loadAll();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '操作失败');
+    } finally {
+      setRevokingBatch(false);
+    }
+  };
+
+  const otherSessionsCount = sessions.filter((s) => !s.current).length;
+
+  const password2faTabs: NonNullable<React.ComponentProps<typeof Tabs>['items']> = [];
+  if ((overview?.passkeyCount ?? passkeys.length) > 0) {
+    password2faTabs.push({
+      key: 'passkey',
+      label: (
+        <span>
+          <KeyOutlined /> Passkey 验证
+        </span>
+      ),
+      children: (
+        <Space orientation="vertical" size="middle" style={{ width: '100%', paddingTop: 8 }}>
+          <Typography.Text type="secondary">
+            点击下方按钮并使用已绑定的 Passkey（指纹 / 面容 / 安全密钥）完成身份验证。
+          </Typography.Text>
+          <Button
+            type="primary"
+            size="large"
+            icon={<KeyOutlined />}
+            loading={changingPassword}
+            onClick={() => void handleConfirmPasswordWithPasskey()}
+            block
+          >
+            使用 Passkey 验证并修改主密码
+          </Button>
+        </Space>
+      ),
+    });
+  }
+  if (overview?.totpEnabled) {
+    password2faTabs.push({
+      key: 'totp',
+      label: (
+        <span>
+          <SafetyOutlined /> TOTP 验证码
+        </span>
+      ),
+      children: (
+        <Form
+          form={password2faForm}
+          layout="vertical"
+          onFinish={handleConfirmPasswordWithTotp}
+          style={{ paddingTop: 8 }}
+        >
+          <Form.Item
+            name="totpCode"
+            label="6 位动态验证码"
+            rules={[{ required: true, pattern: /^\d{6}$/, message: '请输入 6 位数字验证码' }]}
+          >
+            <Input size="large" maxLength={6} placeholder="000000" autoFocus />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" size="large" loading={changingPassword} block>
+            验证并修改主密码
+          </Button>
+        </Form>
+      ),
+    });
+  }
 
   const passkeyColumns: ColumnsType<PasskeyItem> = [
     { title: '设备名称', dataIndex: 'label' },
@@ -261,7 +402,7 @@ export const SecurityPage: React.FC = () => {
 
   return (
     <Card
-      loading={loading}
+      loading={loading && !overview}
       title={
         <Space>
           <SafetyOutlined />
@@ -270,6 +411,8 @@ export const SecurityPage: React.FC = () => {
       }
     >
       <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
         items={[
           {
             key: 'passkeys',
@@ -292,7 +435,7 @@ export const SecurityPage: React.FC = () => {
                     添加 Passkey
                   </Button>
                 </div>
-                <Table rowKey="id" columns={passkeyColumns} dataSource={passkeys} pagination={false} />
+                <Table rowKey="id" loading={loading} columns={passkeyColumns} dataSource={passkeys} pagination={false} />
               </Space>
             ),
           },
@@ -358,47 +501,50 @@ export const SecurityPage: React.FC = () => {
               </span>
             ),
             children: (
-              <Form
-                form={passwordForm}
-                layout="vertical"
-                onFinish={handleChangePassword}
-                style={{ maxWidth: 420 }}
-              >
-                <Form.Item name="currentPassword" label="当前主密码" rules={[{ required: true, message: '请输入当前主密码' }]}>
-                  <Input.Password />
-                </Form.Item>
-                <Form.Item
-                  name="newPassword"
-                  label="新主密码（至少 10 位）"
-                  rules={[
-                    { required: true, message: '请输入新主密码' },
-                    { min: 10, message: '新主密码长度至少 10 位' },
-                  ]}
-                >
-                  <Input.Password />
-                </Form.Item>
-                <Form.Item
-                  name="confirmPassword"
-                  label="确认新主密码"
-                  dependencies={['newPassword']}
-                  rules={[
-                    { required: true, message: '请再次输入新主密码' },
-                    ({ getFieldValue }) => ({
-                      validator(_, value) {
-                        if (!value || getFieldValue('newPassword') === value) {
-                          return Promise.resolve();
-                        }
-                        return Promise.reject(new Error('两次输入的新主密码不一致'));
-                      },
-                    }),
-                  ]}
-                >
-                  <Input.Password />
-                </Form.Item>
-                <Button type="primary" htmlType="submit" loading={changingPassword}>
-                  确认修改主密码
-                </Button>
-              </Form>
+              <div style={{ maxWidth: 420 }}>
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  title="修改主密码需要二次验证（Passkey 或 TOTP 验证码），修改后其他设备会话将自动注销。"
+                />
+                <Form form={passwordForm} layout="vertical" onFinish={handleChangePassword}>
+                  <Form.Item name="currentPassword" label="当前主密码" rules={[{ required: true, message: '请输入当前主密码' }]}>
+                    <Input.Password />
+                  </Form.Item>
+                  <Form.Item
+                    name="newPassword"
+                    label="新主密码（至少 10 位）"
+                    rules={[
+                      { required: true, message: '请输入新主密码' },
+                      { min: 10, message: '新主密码长度至少 10 位' },
+                    ]}
+                  >
+                    <Input.Password />
+                  </Form.Item>
+                  <Form.Item
+                    name="confirmPassword"
+                    label="确认新主密码"
+                    dependencies={['newPassword']}
+                    rules={[
+                      { required: true, message: '请再次输入新主密码' },
+                      ({ getFieldValue }) => ({
+                        validator(_, value) {
+                          if (!value || getFieldValue('newPassword') === value) {
+                            return Promise.resolve();
+                          }
+                          return Promise.reject(new Error('两次输入的新主密码不一致'));
+                        },
+                      }),
+                    ]}
+                  >
+                    <Input.Password />
+                  </Form.Item>
+                  <Button type="primary" htmlType="submit">
+                    下一步：二次验证
+                  </Button>
+                </Form>
+              </div>
             ),
           },
           {
@@ -409,7 +555,65 @@ export const SecurityPage: React.FC = () => {
               </span>
             ),
             children: (
-              <Table rowKey="id" columns={sessionColumns} dataSource={sessions} pagination={false} />
+              <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  {selectedSessionIds.length > 0 ? (
+                    <Space size={4}>
+                      <Typography.Text>已选择 {selectedSessionIds.length} 个会话</Typography.Text>
+                      <Button type="link" size="small" onClick={() => setSelectedSessionIds([])}>
+                        清空选择
+                      </Button>
+                    </Space>
+                  ) : (
+                    <Typography.Text type="secondary">
+                      共 {sessions.length} 个活跃会话，当前会话不可下线
+                    </Typography.Text>
+                  )}
+                  <Space wrap>
+                    <Popconfirm
+                      title={`确认下线选中的 ${selectedSessionIds.length} 个设备会话？`}
+                      onConfirm={() => void handleBatchRevokeSessions()}
+                      disabled={selectedSessionIds.length === 0}
+                    >
+                      <Button danger disabled={selectedSessionIds.length === 0} loading={revokingBatch}>
+                        批量下线{selectedSessionIds.length > 0 ? ` (${selectedSessionIds.length})` : ''}
+                      </Button>
+                    </Popconfirm>
+                    <Popconfirm
+                      title={`确认下线除当前设备外的全部 ${otherSessionsCount} 个会话？`}
+                      onConfirm={() => void handleRevokeOtherSessions()}
+                      disabled={otherSessionsCount === 0}
+                    >
+                      <Button danger type="primary" ghost disabled={otherSessionsCount === 0} loading={revokingBatch}>
+                        下线其他全部
+                      </Button>
+                    </Popconfirm>
+                    <Button icon={<ReloadOutlined />} onClick={() => void loadAll()}>
+                      刷新
+                    </Button>
+                  </Space>
+                </div>
+                <Table
+                  rowKey="id"
+                  loading={loading}
+                  columns={sessionColumns}
+                  dataSource={sessions}
+                  pagination={false}
+                  rowSelection={{
+                    selectedRowKeys: selectedSessionIds,
+                    onChange: setSelectedSessionIds,
+                    getCheckboxProps: (record) => ({ disabled: record.current }),
+                  }}
+                />
+              </Space>
             ),
           },
         ]}
@@ -546,6 +750,24 @@ export const SecurityPage: React.FC = () => {
               复制全部恢复码
             </Button>
           </Space>
+        )}
+      </Modal>
+
+      <Modal
+        title="二次验证 · 修改主密码"
+        open={Boolean(pendingPasswordChange)}
+        onCancel={() => {
+          if (!changingPassword) {
+            setPendingPasswordChange(null);
+          }
+        }}
+        footer={null}
+        destroyOnHidden
+      >
+        {password2faTabs.length > 0 ? (
+          <Tabs defaultActiveKey={password2faTabs[0]?.key} items={password2faTabs} />
+        ) : (
+          <Alert type="warning" showIcon title="当前账号尚未启用任何二次验证方式（Passkey 或 TOTP）" />
         )}
       </Modal>
     </Card>

@@ -1,5 +1,5 @@
 import React from 'react';
-import { App as AntdApp, ConfigProvider, Layout, Spin, theme } from 'antd';
+import { App as AntdApp, ConfigProvider, Spin, theme } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { SystemProvider, useSystem } from './context/SystemContext';
@@ -17,35 +17,33 @@ import { SshCredentialsPage } from './pages/SshCredentialsPage';
 import { TerminalPage } from './pages/TerminalPage';
 
 const AppRoutes: React.FC = () => {
-  const { status, loading } = useSystem();
+  const { status, loading, darkMode } = useSystem();
 
   if (loading || !status) {
     return (
-      <Layout className="auth-page-shell">
+      <div className="auth-shell" data-theme={darkMode ? 'dark' : 'light'}>
+        <div className="auth-shell-grid" aria-hidden="true" />
+        <div className="auth-shell-glow" aria-hidden="true" />
         <Spin size="large" />
-      </Layout>
+      </div>
     );
   }
 
   if (!status.initialized) {
     return (
-      <Layout className="auth-page-shell">
-        <Routes>
-          <Route path="/setup" element={<SetupWizardPage />} />
-          <Route path="*" element={<Navigate to="/setup" replace />} />
-        </Routes>
-      </Layout>
+      <Routes>
+        <Route path="/setup" element={<SetupWizardPage />} />
+        <Route path="*" element={<Navigate to="/setup" replace />} />
+      </Routes>
     );
   }
 
   if (!status.authenticated || status.vaultSealed) {
     return (
-      <Layout className="auth-page-shell">
-        <Routes>
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="*" element={<Navigate to="/login" replace />} />
-        </Routes>
-      </Layout>
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="*" element={<Navigate to="/login" replace />} />
+      </Routes>
     );
   }
 

@@ -16,6 +16,7 @@ import com.cloudserver.manager.vault.VaultService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.Size;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -249,28 +250,90 @@ public class SecurityCenterController {
         return ApiResponse.ok(new RecoveryCodesResponse(codes));
     }
 
+    @PostMapping("/password/passkey-options")
+    public ApiResponse<Map<String, Object>> passwordChangePasskeyOptions(
+            @AuthenticationPrincipal AuthenticatedUser authUser
+    ) {
+        List<UserPasskeyEntity> passkeys = passkeyService.listByUserId(authUser.userId());
+        if (passkeys.isEmpty()) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "No passkeys registered");
+        }
+        return ApiResponse.ok(passkeyService.createAssertionOptions(
+                "pwd:" + authUser.userId() + ":" + authUser.sessionId(),
+                passkeys
+        ));
+    }
+
     @PostMapping("/password")
     public ApiResponse<Void> changePassword(
             @AuthenticationPrincipal AuthenticatedUser authUser,
             @Valid @RequestBody ChangePasswordRequest request,
+            @RequestHeader(value = "Origin", required = false) String origin,
             HttpServletRequest httpRequest
     ) {
         UserEntity user = requireUser(authUser.userId());
-        String newVerifier = vaultService.rotateMasterPassword(
-                request.currentPassword().toCharArray(),
-                user.getPasswordVerifier(),
-                request.newPassword().toCharArray()
-        );
+        boolean hasPasskey = request.passkeyCredentialJson() != null && !request.passkeyCredentialJson().isBlank();
+        boolean hasTotp = request.totpCode() != null && !request.totpCode().isBlank();
+        if (!hasPasskey && !hasTotp) {
+            throw new BizException(ErrorCode.INVALID_2FA, "2FA verification (TOTP or Passkey) is required");
+        }
 
-        UserEntity update = new UserEntity();
-        update.setId(user.getId());
-        update.setPasswordVerifier(newVerifier);
-        update.setUpdatedAt(System.currentTimeMillis());
-        userMapper.updateById(update);
+        byte[] dek = vaultService.verifyAndUnwrapDek(request.currentPassword().toCharArray(), user.getPasswordVerifier());
+        try {
+            String method;
+            Long matchedTotpWindow = null;
+            if (hasPasskey) {
+                List<UserPasskeyEntity> passkeys = passkeyService.listByUserId(user.getId());
+                if (passkeys.isEmpty()) {
+                    throw new BizException(ErrorCode.INVALID_2FA, "No passkeys registered");
+                }
+                UserPasskeyEntity used = passkeyService.verifyAssertion(
+                        "pwd:" + user.getId() + ":" + authUser.sessionId(),
+                        passkeys,
+                        request.passkeyCredentialJson(),
+                        origin
+                );
+                method = "passkey:" + used.getLabel();
+            } else {
+                if (!Boolean.TRUE.equals(user.getTotpEnabled()) || user.getTotpSecretEnc() == null) {
+                    throw new BizException(ErrorCode.INVALID_2FA, "TOTP is not enabled");
+                }
+                String totpSecret = vaultService.decryptStringWithKey(
+                        dek,
+                        "users:" + user.getId() + ":totp_secret",
+                        user.getTotpSecretEnc()
+                );
+                matchedTotpWindow = totpService.verifyCode(totpSecret, request.totpCode(), user.getLastTotpWindow());
+                if (matchedTotpWindow == null) {
+                    throw new BizException(ErrorCode.INVALID_2FA, "Invalid 6-digit TOTP code");
+                }
+                method = "totp";
+            }
 
-        sessionService.revokeOtherSessions(user.getId(), authUser.sessionId());
-        auditService.record(user.getId(), "security.password.changed", "user", user.getId(), ClientIpResolver.resolve(httpRequest), Map.of());
-        return ApiResponse.ok();
+            String newVerifier = vaultService.rotateMasterPasswordWithDek(dek, request.newPassword().toCharArray());
+
+            UserEntity update = new UserEntity();
+            update.setId(user.getId());
+            update.setPasswordVerifier(newVerifier);
+            if (matchedTotpWindow != null) {
+                update.setLastTotpWindow(matchedTotpWindow);
+            }
+            update.setUpdatedAt(System.currentTimeMillis());
+            userMapper.updateById(update);
+
+            sessionService.revokeOtherSessions(user.getId(), authUser.sessionId());
+            auditService.record(
+                    user.getId(),
+                    "security.password.changed",
+                    "user",
+                    user.getId(),
+                    ClientIpResolver.resolve(httpRequest),
+                    Map.of("method", method)
+            );
+            return ApiResponse.ok();
+        } finally {
+            java.util.Arrays.fill(dek, (byte) 0);
+        }
     }
 
     @GetMapping("/sessions")
@@ -304,6 +367,51 @@ public class SecurityCenterController {
         }
         auditService.record(authUser.userId(), "security.session.revoked", "session", id, ClientIpResolver.resolve(httpRequest), Map.of());
         return ApiResponse.ok();
+    }
+
+    @PostMapping("/sessions/batch-revoke")
+    public ApiResponse<BatchRevokeSessionsResponse> batchRevokeSessions(
+            @AuthenticationPrincipal AuthenticatedUser authUser,
+            @Valid @RequestBody BatchRevokeSessionsRequest request,
+            HttpServletRequest httpRequest
+    ) {
+        List<String> targetIds = request.sessionIds().stream()
+                .filter(id -> id != null && !id.isBlank())
+                .map(String::trim)
+                .filter(id -> !id.equals(authUser.sessionId()))
+                .distinct()
+                .toList();
+        int revokedCount = sessionService.revokeSessions(authUser.userId(), targetIds, authUser.sessionId());
+        if (revokedCount > 0) {
+            auditService.record(
+                    authUser.userId(),
+                    "security.session.batch_revoked",
+                    "session",
+                    null,
+                    ClientIpResolver.resolve(httpRequest),
+                    Map.of("count", revokedCount, "sessionIds", targetIds)
+            );
+        }
+        return ApiResponse.ok(new BatchRevokeSessionsResponse(revokedCount));
+    }
+
+    @PostMapping("/sessions/revoke-others")
+    public ApiResponse<BatchRevokeSessionsResponse> revokeOtherSessions(
+            @AuthenticationPrincipal AuthenticatedUser authUser,
+            HttpServletRequest httpRequest
+    ) {
+        int revokedCount = sessionService.revokeOtherSessions(authUser.userId(), authUser.sessionId());
+        if (revokedCount > 0) {
+            auditService.record(
+                    authUser.userId(),
+                    "security.session.revoked_others",
+                    "session",
+                    null,
+                    ClientIpResolver.resolve(httpRequest),
+                    Map.of("count", revokedCount)
+            );
+        }
+        return ApiResponse.ok(new BatchRevokeSessionsResponse(revokedCount));
     }
 
     private UserEntity requireUser(String userId) {
@@ -354,7 +462,9 @@ public class SecurityCenterController {
 
     public record ChangePasswordRequest(
             @NotBlank String currentPassword,
-            @NotBlank @Size(min = 10, max = 128, message = "New password must be at least 10 characters") String newPassword
+            @NotBlank @Size(min = 10, max = 128, message = "New password must be at least 10 characters") String newPassword,
+            String totpCode,
+            String passkeyCredentialJson
     ) {
     }
 
@@ -369,5 +479,11 @@ public class SecurityCenterController {
             long expiresAt,
             boolean current
     ) {
+    }
+
+    public record BatchRevokeSessionsRequest(@NotEmpty List<@NotBlank String> sessionIds) {
+    }
+
+    public record BatchRevokeSessionsResponse(int revokedCount) {
     }
 }

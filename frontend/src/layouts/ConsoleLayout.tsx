@@ -132,11 +132,23 @@ export const ConsoleLayout: React.FC = () => {
         style={{
           background: token.colorBgContainer,
           borderInlineEnd: `1px solid ${token.colorBorderSecondary}`,
+          position: 'sticky',
+          top: 0,
+          bottom: 0,
+          insetInlineStart: 0,
+          height: '100vh',
+          alignSelf: 'flex-start',
+          overflow: 'auto',
+          scrollbarWidth: 'thin',
         }}
       >
         <div
           style={{
             height: 56,
+            position: 'sticky',
+            top: 0,
+            zIndex: 1,
+            background: token.colorBgContainer,
             display: 'flex',
             alignItems: 'center',
             justifyContent: collapsed ? 'center' : 'flex-start',
@@ -158,15 +170,18 @@ export const ConsoleLayout: React.FC = () => {
           selectedKeys={[location.pathname]}
           items={menuItems}
           onClick={({ key }) => navigate(key)}
-          style={{ background: 'transparent', borderInlineEnd: 0, paddingTop: 8 }}
+          style={{ background: 'transparent', borderInlineEnd: 0, paddingTop: 8, paddingBottom: 56 }}
         />
       </Sider>
 
-      <Layout>
+      <Layout style={{ minWidth: 0 }}>
         <Header
           style={{
             height: 56,
             lineHeight: 'normal',
+            position: 'sticky',
+            top: 0,
+            zIndex: 10,
             paddingInline: 24,
             background: token.colorBgContainer,
             borderBottom: `1px solid ${token.colorBorderSecondary}`,

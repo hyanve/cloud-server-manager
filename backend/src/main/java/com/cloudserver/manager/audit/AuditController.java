@@ -27,9 +27,23 @@ public class AuditController {
     public ApiResponse<AuditLogPageResponse> listLogs(
             @RequestParam(defaultValue = "1") long page,
             @RequestParam(defaultValue = "20") long size,
-            @RequestParam(required = false) String action
+            @RequestParam(required = false) String action,
+            @RequestParam(required = false) String targetType,
+            @RequestParam(required = false) String clientIp,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) Long startTime,
+            @RequestParam(required = false) Long endTime
     ) {
-        Page<AuditLogEntity> result = auditService.queryPage(page, size, action);
+        Page<AuditLogEntity> result = auditService.queryPage(
+                page,
+                size,
+                action,
+                targetType,
+                clientIp,
+                keyword,
+                startTime,
+                endTime
+        );
         List<AuditLogItem> items = result.getRecords().stream()
                 .map(e -> new AuditLogItem(
                         e.getId(),

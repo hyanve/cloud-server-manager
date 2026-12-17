@@ -10,6 +10,7 @@ import type {
   GeoIpInfo,
   LoginStep1Response,
   LoginSuccessResponse,
+  PasskeyAuthenticationOptions,
   PasskeyItem,
   PasskeyRegistrationOptions,
   PowerAction,
@@ -145,26 +146,70 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ currentPassword }),
       }),
-    changePassword: (currentPassword: string, newPassword: string) =>
+    getPasswordPasskeyOptions: () =>
+      request<PasskeyAuthenticationOptions>('/api/v1/security/password/passkey-options', {
+        method: 'POST',
+      }),
+    changePassword: (payload: {
+      currentPassword: string;
+      newPassword: string;
+      totpCode?: string;
+      passkeyCredentialJson?: string;
+    }) =>
       request<void>('/api/v1/security/password', {
         method: 'POST',
-        body: JSON.stringify({ currentPassword, newPassword }),
+        body: JSON.stringify(payload),
       }),
     listSessions: () => request<SessionItem[]>('/api/v1/security/sessions'),
     revokeSession: (id: string) =>
       request<void>(`/api/v1/security/sessions/${id}`, {
         method: 'DELETE',
       }),
+    batchRevokeSessions: (sessionIds: string[]) =>
+      request<{ revokedCount: number }>('/api/v1/security/sessions/batch-revoke', {
+        method: 'POST',
+        body: JSON.stringify({ sessionIds }),
+      }),
+    revokeOtherSessions: () =>
+      request<{ revokedCount: number }>('/api/v1/security/sessions/revoke-others', {
+        method: 'POST',
+      }),
   },
 
   audit: {
-    listLogs: (page: number, size: number, action?: string) => {
+    listLogs: (
+      page: number,
+      size: number,
+      filters?: {
+        action?: string;
+        targetType?: string;
+        clientIp?: string;
+        keyword?: string;
+        startTime?: number;
+        endTime?: number;
+      },
+    ) => {
       const params = new URLSearchParams({
         page: String(page),
         size: String(size),
       });
-      if (action) {
-        params.set('action', action);
+      if (filters?.action) {
+        params.set('action', filters.action);
+      }
+      if (filters?.targetType) {
+        params.set('targetType', filters.targetType);
+      }
+      if (filters?.clientIp) {
+        params.set('clientIp', filters.clientIp);
+      }
+      if (filters?.keyword) {
+        params.set('keyword', filters.keyword);
+      }
+      if (filters?.startTime !== undefined) {
+        params.set('startTime', String(filters.startTime));
+      }
+      if (filters?.endTime !== undefined) {
+        params.set('endTime', String(filters.endTime));
       }
       return request<AuditLogPage>(`/api/v1/audit/logs?${params.toString()}`);
     },

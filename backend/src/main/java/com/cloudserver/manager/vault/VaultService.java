@@ -222,6 +222,14 @@ public class VaultService {
 
     public String rotateMasterPassword(char[] currentPassword, String currentVerifier, char[] newPassword) {
         byte[] dek = verifyAndUnwrapDek(currentPassword, currentVerifier);
+        try {
+            return rotateMasterPasswordWithDek(dek, newPassword);
+        } finally {
+            Arrays.fill(dek, (byte) 0);
+        }
+    }
+
+    public String rotateMasterPasswordWithDek(byte[] dek, char[] newPassword) {
         byte[] newSalt = new byte[16];
         secureRandom.nextBytes(newSalt);
 
@@ -250,7 +258,6 @@ public class VaultService {
             return newDerived.authVerifier();
         } finally {
             newDerived.wipe();
-            Arrays.fill(dek, (byte) 0);
         }
     }
 }

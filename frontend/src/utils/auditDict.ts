@@ -24,6 +24,8 @@ export const AUDIT_ACTION_MAP: Record<string, AuditActionMeta> = {
   'security.recovery_codes.regenerated': { label: '重置应急恢复码', color: 'warning' },
   'security.password.changed': { label: '修改主密码', color: 'warning' },
   'security.session.revoked': { label: '下线设备会话', color: 'warning' },
+  'security.session.batch_revoked': { label: '批量下线设备会话', color: 'warning' },
+  'security.session.revoked_others': { label: '下线其他全部会话', color: 'warning' },
 
   'proxy.created': { label: '新增代理节点', color: 'blue' },
   'proxy.updated': { label: '更新代理节点', color: 'blue' },
@@ -75,6 +77,11 @@ export function getAuditActionMeta(action: string): AuditActionMeta {
   return AUDIT_ACTION_MAP[action] ?? { label: action, color: 'default' };
 }
 
+export function getAuditTargetTypeLabel(targetType: string | null): string {
+  if (!targetType) return '-';
+  return AUDIT_TARGET_MAP[targetType] ?? targetType;
+}
+
 export function formatAuditTarget(targetType: string | null, targetId: string | null): string {
   if (!targetType) return '-';
   const typeLabel = AUDIT_TARGET_MAP[targetType] ?? targetType;
@@ -85,6 +92,14 @@ export const AUDIT_ACTION_OPTIONS: Array<{ label: string; value: string }> = [
   { label: '全部操作', value: '' },
   ...Object.entries(AUDIT_ACTION_MAP).map(([value, meta]) => ({
     label: meta.label,
+    value,
+  })),
+];
+
+export const AUDIT_TARGET_TYPE_OPTIONS: Array<{ label: string; value: string }> = [
+  { label: '全部类型', value: '' },
+  ...Object.entries(AUDIT_TARGET_MAP).map(([value, label]) => ({
+    label,
     value,
   })),
 ];

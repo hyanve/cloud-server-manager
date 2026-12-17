@@ -115,13 +115,33 @@ public class SessionService {
         return deleted > 0;
     }
 
-    public void revokeOtherSessions(String userId, String keepSessionId) {
+    public int revokeSessions(String userId, List<String> sessionIds, String keepSessionId) {
+        if (sessionIds == null || sessionIds.isEmpty()) {
+            return 0;
+        }
+        List<String> targetIds = sessionIds.stream()
+                .filter(id -> id != null && !id.isBlank())
+                .map(String::trim)
+                .filter(id -> !id.equals(keepSessionId))
+                .distinct()
+                .toList();
+        if (targetIds.isEmpty()) {
+            return 0;
+        }
+        return sessionMapper.delete(
+                new LambdaQueryWrapper<UserSessionEntity>()
+                        .eq(UserSessionEntity::getUserId, userId)
+                        .in(UserSessionEntity::getId, targetIds)
+        );
+    }
+
+    public int revokeOtherSessions(String userId, String keepSessionId) {
         LambdaQueryWrapper<UserSessionEntity> wrapper = new LambdaQueryWrapper<UserSessionEntity>()
                 .eq(UserSessionEntity::getUserId, userId);
         if (keepSessionId != null && !keepSessionId.isBlank()) {
             wrapper.ne(UserSessionEntity::getId, keepSessionId);
         }
-        sessionMapper.delete(wrapper);
+        return sessionMapper.delete(wrapper);
     }
 
     @Scheduled(fixedDelay = 3600_000L)

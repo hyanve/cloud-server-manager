@@ -51,10 +51,45 @@ public class AuditService {
     }
 
     public Page<AuditLogEntity> queryPage(long page, long size, String action) {
+        return queryPage(page, size, action, null, null, null, null, null);
+    }
+
+    public Page<AuditLogEntity> queryPage(
+            long page,
+            long size,
+            String action,
+            String targetType,
+            String clientIp,
+            String keyword,
+            Long startTime,
+            Long endTime
+    ) {
+        String trimmedAction = trimToNull(action);
+        String trimmedTargetType = trimToNull(targetType);
+        String trimmedIp = trimToNull(clientIp);
+        String trimmedKeyword = trimToNull(keyword);
+
         LambdaQueryWrapper<AuditLogEntity> wrapper = new LambdaQueryWrapper<AuditLogEntity>()
-                .eq(action != null && !action.isBlank(), AuditLogEntity::getAction, action)
-                .orderByDesc(AuditLogEntity::getCreatedAt)
+                .eq(trimmedAction != null, AuditLogEntity::getAction, trimmedAction)
+                .eq(trimmedTargetType != null, AuditLogEntity::getTargetType, trimmedTargetType)
+                .like(trimmedIp != null, AuditLogEntity::getClientIp, trimmedIp)
+                .ge(startTime != null, AuditLogEntity::getCreatedAt, startTime)
+                .le(endTime != null, AuditLogEntity::getCreatedAt, endTime);
+        if (trimmedKeyword != null) {
+            wrapper.and(w -> w.like(AuditLogEntity::getTargetId, trimmedKeyword)
+                    .or()
+                    .like(AuditLogEntity::getDetailJson, trimmedKeyword));
+        }
+        wrapper.orderByDesc(AuditLogEntity::getCreatedAt)
                 .orderByDesc(AuditLogEntity::getId);
         return auditLogMapper.selectPage(Page.of(Math.max(1, page), Math.min(100, Math.max(1, size))), wrapper);
+    }
+
+    private String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 }

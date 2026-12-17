@@ -29,6 +29,7 @@ import {
 } from 'antd';
 import { api } from '../api/endpoints';
 import { ApiError, setAccessToken } from '../api/http';
+import { AuthShell } from '../components/AuthShell';
 import { useSystem } from '../context/SystemContext';
 import type { TotpSetupInfo } from '../types/api';
 import { getBrowserDeviceName } from '../utils/format';
@@ -148,9 +149,8 @@ export const SetupWizardPage: React.FC = () => {
   const hasAny2FA = totpBound || boundPasskeys.length > 0;
 
   return (
-    <div className="auth-page-shell">
-      <Card style={{ width: '100%', maxWidth: 760 }} title="Cloud Server Manager · 初始化向导">
-        <Steps
+    <AuthShell maxWidth={760}>
+      <Steps
           current={step}
           style={{ marginBottom: 28 }}
           items={[
@@ -344,7 +344,6 @@ export const SetupWizardPage: React.FC = () => {
             </Button>
           </Space>
         )}
-      </Card>
-    </div>
+    </AuthShell>
   );
 };
